@@ -1,0 +1,931 @@
+use crate::engine::find_existing_opencode;
+use axum::{
+    extract::{DefaultBodyLimit, Multipart, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    fs,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    process::Command,
+    sync::{oneshot, Semaphore},
+    time::timeout,
+};
+use tower_http::cors::{Any, CorsLayer};
+use uuid::Uuid;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone)]
+pub struct BridgeConfig {
+    pub host: String,
+    pub port: u16,
+    pub opencode_bin: String,
+    pub default_model: String,
+    pub attach_url: Option<String>,
+    pub workdir: PathBuf,
+    pub timeout_secs: u64,
+    pub max_concurrent: usize,
+    pub api_key: Option<String>,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            opencode_bin: "opencode".to_string(),
+            default_model: "opencode/deepseek-v4.1-flash-free".to_string(),
+            attach_url: None,
+            workdir: PathBuf::from(home).join("opencode-local-bridge-sandbox"),
+            timeout_secs: 180,
+            max_concurrent: 2,
+            api_key: None,
+        }
+    }
+}
+
+pub fn is_vision_model(model: &str) -> bool {
+    let low = model.to_lowercase();
+    [
+        "-vl",
+        "vision",
+        "omni",
+        "deepseek-v4",
+        "mimo-v2",
+        "muse-ember",
+        "muse-glimmer",
+        "gemma-4",
+        "qwen4",
+        "qwen3.8",
+        "claude",
+        "gpt-4",
+        "gpt-5",
+        "gemini",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+pub fn bundled_opencode_path() -> Option<PathBuf> {
+    find_existing_opencode()
+}
+
+pub fn resolve_opencode_bin(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed == "opencode" || trimmed == "opencode.exe" {
+        if let Some(found) = find_existing_opencode() {
+            return found.to_string_lossy().to_string();
+        }
+        return if cfg!(target_os = "windows") {
+            "opencode.exe".to_string()
+        } else {
+            "opencode".to_string()
+        };
+    }
+    trimmed.to_string()
+}
+
+fn augmented_path() -> String {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let current = std::env::var("PATH").unwrap_or_default();
+
+    if cfg!(target_os = "windows") {
+        let mut extras = vec![
+            format!("{home}\\.opencode\\bin"),
+            format!("{home}\\.cargo\\bin"),
+        ];
+        if !current.is_empty() {
+            extras.push(current);
+        }
+        extras.join(";")
+    } else {
+        let mut extras = vec![
+            format!("{home}/.opencode/bin"),
+            format!("{home}/.local/bin"),
+            "/opt/homebrew/bin".to_string(),
+            "/usr/local/bin".to_string(),
+            format!("{home}/.cargo/bin"),
+        ];
+        if !current.is_empty() {
+            extras.push(current);
+        }
+        extras.join(":")
+    }
+}
+
+fn new_opencode_cmd(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("PATH", augmented_path());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[derive(Clone)]
+pub struct LogBuffer {
+    entries: Arc<Mutex<Vec<String>>>,
+}
+
+impl LogBuffer {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn push(&self, msg: impl Into<String>) {
+        let mut guard = self.entries.lock().unwrap();
+        let line = format!("[{}] {}", short_time(), msg.into());
+        guard.push(line);
+        if guard.len() > 300 {
+            let drain = guard.len() - 300;
+            guard.drain(0..drain);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    config: BridgeConfig,
+    active_model: Arc<RwLock<String>>,
+    semaphore: Arc<Semaphore>,
+    logs: LogBuffer,
+}
+
+pub struct ServerHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    pub bind_addr: String,
+}
+
+impl ServerHandle {
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SimpleChatRequest {
+    prompt: String,
+    model: Option<String>,
+    /// Danh sách ảnh: có thể là đường dẫn file local hoặc chuỗi data:image/...;base64,...
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SimpleChatResponse {
+    model: String,
+    reply: String,
+    duration_ms: u128,
+}
+
+#[derive(Deserialize)]
+struct OpenAIChatRequest {
+    model: Option<String>,
+    messages: Vec<OpenAIMessage>,
+    #[serde(default)]
+    stream: bool,
+}
+
+#[derive(Deserialize)]
+struct OpenAIMessage {
+    role: String,
+    content: Value,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: ErrorDetail,
+}
+
+#[derive(Serialize)]
+struct ErrorDetail {
+    message: String,
+    #[serde(rename = "type")]
+    error_type: String,
+}
+
+pub async fn start_server(
+    config: BridgeConfig,
+    active_model: Arc<RwLock<String>>,
+    logs: LogBuffer,
+) -> Result<ServerHandle, String> {
+    if let Err(e) = fs::create_dir_all(&config.workdir) {
+        logs.push(format!(
+            "Cảnh báo: không tạo được thư mục sandbox {:?}: {e}",
+            config.workdir
+        ));
+    }
+
+    let bind_addr = format!("{}:{}", config.host.trim(), config.port);
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|e| format!("Không mở được port {bind_addr}: {e}"))?;
+
+    let state = AppState {
+        semaphore: Arc::new(Semaphore::new(config.max_concurrent.max(1))),
+        active_model,
+        config,
+        logs: logs.clone(),
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/chat", post(simple_chat_handler))
+        .route("/chat/upload", post(multipart_chat_handler))
+        .route("/v1/chat/upload", post(multipart_chat_handler))
+        .route("/v1/chat/completions", post(openai_chat_handler))
+        .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
+        .layer(cors)
+        .with_state(state);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let addr_for_log = bind_addr.clone();
+    let logs_task = logs.clone();
+
+    tokio::spawn(async move {
+        logs_task.push(format!("Server đã mở tại http://{addr_for_log}"));
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        });
+        if let Err(e) = server.await {
+            logs_task.push(format!("Server dừng với lỗi: {e}"));
+        } else {
+            logs_task.push(format!("Server tại http://{addr_for_log} đã dừng."));
+        }
+    });
+
+    Ok(ServerHandle {
+        shutdown_tx: Some(shutdown_tx),
+        bind_addr,
+    })
+}
+
+pub async fn list_opencode_models(opencode_bin: &str) -> Result<Vec<String>, String> {
+    let resolved = resolve_opencode_bin(opencode_bin);
+    let out = new_opencode_cmd(&resolved)
+        .arg("models")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Không tìm thấy '{resolved}': {e}."))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("Lệnh `opencode models` lỗi: {stderr}"));
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let models: Vec<String> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("Provider"))
+        .map(|l| l.to_string())
+        .collect();
+
+    Ok(models)
+}
+
+pub async fn invoke_opencode(
+    config: &BridgeConfig,
+    semaphore: &Semaphore,
+    model: &str,
+    prompt: &str,
+    raw_images: &[String],
+) -> Result<String, String> {
+    let _permit = semaphore
+        .acquire()
+        .await
+        .map_err(|e| format!("Semaphore error: {e}"))?;
+
+    if let Err(e) = fs::create_dir_all(&config.workdir) {
+        return Err(format!(
+            "Không tạo được thư mục sandbox {:?}: {e}",
+            config.workdir
+        ));
+    }
+
+    let (attach_files, temp_files) = prepare_image_files(&config.workdir, raw_images)?;
+
+    let resolved = resolve_opencode_bin(&config.opencode_bin);
+    let mut cmd = new_opencode_cmd(&resolved);
+    cmd.arg("run")
+        .arg("--model")
+        .arg(model)
+        .arg("--format")
+        .arg("json");
+
+    if let Some(url) = &config.attach_url {
+        if !url.trim().is_empty() {
+            cmd.arg("--attach").arg(url.trim());
+        }
+    }
+
+    for file_path in &attach_files {
+        cmd.arg("--file").arg(file_path);
+    }
+
+    cmd.arg(prompt)
+        .current_dir(&config.workdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let result = async {
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Không chạy được '{resolved}': {e}"))?;
+
+        let output = timeout(
+            Duration::from_secs(config.timeout_secs.max(10)),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| format!("OpenCode timeout sau {} giây", config.timeout_secs))?
+        .map_err(|e| format!("Lỗi khi chờ OpenCode: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Err(format!(
+                "OpenCode thoát với mã {:?}. stderr: {} | stdout: {}",
+                output.status.code(),
+                stderr,
+                stdout
+            ));
+        }
+
+        let raw = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_opencode_output(&raw))
+    }
+    .await;
+
+    // Dọn file ảnh tạm đã decode từ base64
+    for tmp in temp_files {
+        let _ = fs::remove_file(tmp);
+    }
+
+    result
+}
+
+/// Chuyển danh sách ảnh (đường dẫn local hoặc `data:image/...;base64,...`) thành file để gắn `--file`.
+fn prepare_image_files(
+    workdir: &PathBuf,
+    raw_images: &[String],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut attach_files = Vec::new();
+    let mut temp_files = Vec::new();
+
+    for raw in raw_images {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            // Format: data:image/png;base64,iVBOR...
+            let (meta, b64_data) = rest
+                .split_once(',')
+                .ok_or_else(|| "Chuỗi data URL ảnh không hợp lệ (thiếu dấu phẩy)".to_string())?;
+            let ext = if meta.contains("jpeg") || meta.contains("jpg") {
+                "jpg"
+            } else if meta.contains("webp") {
+                "webp"
+            } else if meta.contains("gif") {
+                "gif"
+            } else {
+                "png"
+            };
+            let cleaned: String = b64_data.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = BASE64
+                .decode(cleaned)
+                .map_err(|e| format!("Decode base64 ảnh thất bại: {e}"))?;
+            let tmp_path = workdir.join(format!("img_{}.{}", Uuid::new_v4(), ext));
+            fs::write(&tmp_path, bytes)
+                .map_err(|e| format!("Không ghi được file ảnh tạm {:?}: {e}", tmp_path))?;
+            attach_files.push(tmp_path.clone());
+            temp_files.push(tmp_path);
+        } else {
+            let path = PathBuf::from(trimmed.strip_prefix("file://").unwrap_or(trimmed));
+            if !path.is_file() {
+                return Err(format!("Không tìm thấy file ảnh: {:?}", path));
+            }
+            attach_files.push(path);
+        }
+    }
+
+    Ok((attach_files, temp_files))
+}
+
+fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), Response> {
+    let Some(secret) = expected.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if provided != secret {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing Bearer token",
+            "authentication_error",
+        ));
+    }
+    Ok(())
+}
+
+fn error_response(status: StatusCode, msg: impl Into<String>, err_type: &str) -> Response {
+    (
+        status,
+        Json(ErrorResponse {
+            error: ErrorDetail {
+                message: msg.into(),
+                error_type: err_type.to_string(),
+            },
+        }),
+    )
+        .into_response()
+}
+
+async fn health_handler(State(state): State<AppState>) -> Json<Value> {
+    let resolved = resolve_opencode_bin(&state.config.opencode_bin);
+    let version_check = new_opencode_cmd(&resolved)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+
+    let (opencode_ready, version) = match version_check {
+        Ok(out) if out.status.success() => (
+            true,
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ),
+        Ok(out) => (
+            false,
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Err(e) => (false, format!("Not found ({e})")),
+    };
+
+    let current_default = state.active_model.read().unwrap().clone();
+    Json(json!({
+        "status": if opencode_ready { "ok" } else { "opencode_cli_missing" },
+        "opencode_bin": resolved,
+        "bundled": bundled_opencode_path().is_some(),
+        "opencode_version": version,
+        "default_model": current_default,
+        "vision_supported": is_vision_model(&current_default),
+        "attach_url": state.config.attach_url,
+    }))
+}
+
+async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    let now = unix_ts();
+    let fallback_model = state.active_model.read().unwrap().clone();
+    let list = list_opencode_models(&state.config.opencode_bin)
+        .await
+        .unwrap_or_else(|_| vec![fallback_model]);
+
+    let data: Vec<Value> = list
+        .into_iter()
+        .map(|id| {
+            let vision = is_vision_model(&id);
+            json!({
+                "id": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "opencode-local",
+                "vision": vision
+            })
+        })
+        .collect();
+
+    Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+async fn simple_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SimpleChatRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "prompt không được rỗng",
+            "invalid_request",
+        );
+    }
+
+    let model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.active_model.read().unwrap().clone());
+
+    state.logs.push(format!(
+        "POST /chat -> model={model} images={}",
+        req.images.len()
+    ));
+    let start = Instant::now();
+
+    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &req.images).await {
+        Ok(reply) => {
+            let ms = start.elapsed().as_millis();
+            state.logs.push(format!("POST /chat OK ({ms} ms)"));
+            Json(SimpleChatResponse {
+                model,
+                reply,
+                duration_ms: ms,
+            })
+            .into_response()
+        }
+        Err(e) => {
+            state.logs.push(format!("POST /chat ERR: {e}"));
+            error_response(StatusCode::BAD_GATEWAY, e, "opencode_error")
+        }
+    }
+}
+
+async fn multipart_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    if let Err(e) = fs::create_dir_all(&state.config.workdir) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Không tạo được thư mục sandbox: {e}"),
+            "server_error",
+        );
+    }
+
+    let mut prompt = String::new();
+    let mut model_opt: Option<String> = None;
+    let mut uploaded_paths: Vec<PathBuf> = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_lowercase();
+        let file_name = field.file_name().map(|s| s.to_string());
+
+        if let Some(orig_name) = file_name {
+            // File upload field (files, file, image, images, attachment...)
+            let bytes = match field.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    for p in &uploaded_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("Lỗi đọc file '{orig_name}': {e}"),
+                        "invalid_request",
+                    );
+                }
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let ext = PathBuf::from(&orig_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "bin".to_string());
+
+            let tmp_path = state
+                .config
+                .workdir
+                .join(format!("upload_{}.{}", Uuid::new_v4(), ext));
+            if let Err(e) = fs::write(&tmp_path, &bytes) {
+                for p in &uploaded_paths {
+                    let _ = fs::remove_file(p);
+                }
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Không lưu được file tạm: {e}"),
+                    "server_error",
+                );
+            }
+            uploaded_paths.push(tmp_path);
+        } else {
+            let text = field.text().await.unwrap_or_default();
+            match name.as_str() {
+                "prompt" | "message" | "text" => prompt = text,
+                "model" => {
+                    if !text.trim().is_empty() {
+                        model_opt = Some(text.trim().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let prompt_trimmed = prompt.trim();
+    if prompt_trimmed.is_empty() {
+        for p in &uploaded_paths {
+            let _ = fs::remove_file(p);
+        }
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Thiếu trường 'prompt' trong form-data",
+            "invalid_request",
+        );
+    }
+
+    let model = model_opt.unwrap_or_else(|| state.active_model.read().unwrap().clone());
+    let file_strings: Vec<String> = uploaded_paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    state.logs.push(format!(
+        "POST /chat/upload (form-data) -> model={model} files={}",
+        file_strings.len()
+    ));
+    let start = Instant::now();
+
+    let result = invoke_opencode(
+        &state.config,
+        &state.semaphore,
+        &model,
+        prompt_trimmed,
+        &file_strings,
+    )
+    .await;
+
+    // Dọn toàn bộ file upload tạm sau khi OpenCode xử lý xong
+    for p in &uploaded_paths {
+        let _ = fs::remove_file(p);
+    }
+
+    match result {
+        Ok(reply) => {
+            let ms = start.elapsed().as_millis();
+            state.logs.push(format!("POST /chat/upload OK ({ms} ms)"));
+            Json(json!({
+                "model": model,
+                "files_count": file_strings.len(),
+                "reply": reply,
+                "duration_ms": ms
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            state.logs.push(format!("POST /chat/upload ERR: {e}"));
+            error_response(StatusCode::BAD_GATEWAY, e, "opencode_error")
+        }
+    }
+}
+
+async fn openai_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAIChatRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    if req.messages.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "messages không được rỗng",
+            "invalid_request_error",
+        );
+    }
+
+    let model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.active_model.read().unwrap().clone());
+
+    let (prompt, images) = extract_openai_prompt_and_images(&req.messages);
+    state.logs.push(format!(
+        "POST /v1/chat/completions -> model={model} images={} stream={}",
+        images.len(),
+        req.stream
+    ));
+    let start = Instant::now();
+
+    let reply = match invoke_opencode(&state.config, &state.semaphore, &model, &prompt, &images)
+        .await
+    {
+        Ok(text) => {
+            state.logs.push(format!(
+                "POST /v1/chat/completions OK ({} ms)",
+                start.elapsed().as_millis()
+            ));
+            text
+        }
+        Err(e) => {
+            state.logs.push(format!("POST /v1/chat/completions ERR: {e}"));
+            return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
+        }
+    };
+
+    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let created = unix_ts();
+
+    if req.stream {
+        let chunk1 = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": reply },
+                "finish_reason": Value::Null
+            }]
+        });
+        let chunk2 = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+
+        let events = vec![
+            Ok::<Event, Infallible>(Event::default().data(chunk1.to_string())),
+            Ok(Event::default().data(chunk2.to_string())),
+            Ok(Event::default().data("[DONE]")),
+        ];
+        return Sse::new(tokio_stream::iter(events))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    Json(json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": reply
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0
+        }
+    }))
+    .into_response()
+}
+
+fn extract_openai_prompt_and_images(messages: &[OpenAIMessage]) -> (String, Vec<String>) {
+    let mut images = Vec::new();
+
+    if messages.len() == 1 {
+        let text = extract_content_and_images(&messages[0].content, &mut images);
+        return (text, images);
+    }
+
+    let mut out = String::new();
+    for msg in messages {
+        let text = extract_content_and_images(&msg.content, &mut images);
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[{}]:\n{}\n\n", msg.role.to_uppercase(), text));
+    }
+    (out.trim().to_string(), images)
+}
+
+fn extract_content_and_images(val: &Value, images: &mut Vec<String>) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut texts = Vec::new();
+            for item in items {
+                match item.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                    Some("image_url") => {
+                        if let Some(url) = item
+                            .get("image_url")
+                            .and_then(|u| u.get("url").and_then(|s| s.as_str()).or_else(|| u.as_str()))
+                        {
+                            images.push(url.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            texts.join("\n")
+        }
+        _ => val.to_string(),
+    }
+}
+
+fn parse_opencode_output(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(text) = v
+                .get("part")
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                parts.push(text.to_string());
+            } else if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                parts.push(text.to_string());
+            } else if let Some(text) = v.get("content").and_then(|t| t.as_str()) {
+                parts.push(text.to_string());
+            }
+        }
+    }
+
+    if !parts.is_empty() {
+        parts.join("")
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn short_time() -> String {
+    let secs = unix_ts() % 86400;
+    let h = (secs / 3600 + 7) % 24;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}

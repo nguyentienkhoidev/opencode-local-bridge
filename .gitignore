@@ -1,0 +1,10 @@
+/target/
+/.cache/
+/sandbox/
+.env
+.DS_Store
+
+# Giữ lại 2 file .zip nhẹ trong dist/ để tải trực tiếp từ GitHub, bỏ thư mục giải nén
+/dist/OpenCode Local Bridge.app/
+/dist/OpenCode-Local-Bridge-Windows/
+/dist/*.app/
