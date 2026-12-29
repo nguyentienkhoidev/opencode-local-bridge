@@ -560,82 +560,76 @@ async fn swagger_ui_handler() -> Html<&'static str> {
 
 async fn openapi_spec_handler(State(state): State<AppState>) -> Json<Value> {
     let default_model = state.active_model.read().unwrap().clone();
+    let supports_vision = is_vision_model(&default_model);
     let server_url = format!("http://{}:{}", state.config.host, state.config.port);
 
-    Json(json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "OpenCode Local Bridge API",
-            "version": "0.8.0",
-            "description": "Local AI Gateway kết nối OpenCode (hỗ trợ Cline / Roo Code / Continue chuẩn OpenAI API và upload nhiều file/ảnh qua multipart/form-data). Made by Khoi Nguyen."
-        },
-        "servers": [
-            { "url": server_url, "description": "Local OpenCode Bridge Server" }
-        ],
-        "components": {
-            "securitySchemes": {
-                "BearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "description": "Chỉ bắt buộc nếu bạn có đặt Bearer API Key trong Settings của app."
+    let mut paths = serde_json::Map::new();
+    paths.insert(
+        "/health".to_string(),
+        json!({
+            "get": {
+                "tags": ["System"],
+                "summary": "Kiểm tra trạng thái server & OpenCode Engine",
+                "responses": {
+                    "200": { "description": "Trạng thái server, phiên bản OpenCode và model đang chọn" }
                 }
             }
-        },
-        "security": [{ "BearerAuth": [] }],
-        "paths": {
-            "/health": {
-                "get": {
-                    "tags": ["System"],
-                    "summary": "Kiểm tra trạng thái server & OpenCode Engine",
-                    "responses": {
-                        "200": { "description": "Trạng thái server, phiên bản OpenCode và model đang chọn" }
-                    }
+        }),
+    );
+    paths.insert(
+        "/v1/models".to_string(),
+        json!({
+            "get": {
+                "tags": ["OpenAI Compatible (Cline / Vibecode)"],
+                "summary": "Lấy danh sách model khả dụng chuẩn OpenAI",
+                "responses": {
+                    "200": { "description": "Danh sách model OpenAI format" }
                 }
-            },
-            "/v1/models": {
-                "get": {
-                    "tags": ["OpenAI Compatible (Cline / Vibecode)"],
-                    "summary": "Lấy danh sách model khả dụng chuẩn OpenAI",
-                    "responses": {
-                        "200": { "description": "Danh sách model OpenAI format" }
-                    }
-                }
-            },
-            "/v1/chat/completions": {
-                "post": {
-                    "tags": ["OpenAI Compatible (Cline / Vibecode)"],
-                    "summary": "Chat Completions chuẩn OpenAI (hỗ trợ Cline, Roo Code, Vision base64 & SSE Stream)",
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["messages"],
-                                    "properties": {
-                                        "model": { "type": "string", "example": default_model },
-                                        "stream": { "type": "boolean", "default": false },
-                                        "messages": {
-                                            "type": "array",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "role": { "type": "string", "example": "user" },
-                                                    "content": { "type": "string", "example": "Xin chào, trả lời ngắn gọn bằng tiếng Việt" }
-                                                }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/chat/completions".to_string(),
+        json!({
+            "post": {
+                "tags": ["OpenAI Compatible (Cline / Vibecode)"],
+                "summary": "Chat Completions chuẩn OpenAI (hỗ trợ Cline, Roo Code & SSE Stream)",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["messages"],
+                                "properties": {
+                                    "model": { "type": "string", "example": default_model },
+                                    "stream": { "type": "boolean", "default": false },
+                                    "messages": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "role": { "type": "string", "example": "user" },
+                                                "content": { "type": "string", "example": "Xin chào, trả lời ngắn gọn bằng tiếng Việt" }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    },
-                    "responses": {
-                        "200": { "description": "Phản hồi chuẩn OpenAI chat.completion hoặc SSE stream" }
                     }
+                },
+                "responses": {
+                    "200": { "description": "Phản hồi chuẩn OpenAI chat.completion hoặc SSE stream" }
                 }
-            },
-            "/chat/upload": {
+            }
+        }),
+    );
+
+    if supports_vision {
+        paths.insert(
+            "/chat/upload".to_string(),
+            json!({
                 "post": {
                     "tags": ["Vision & Multi-File Upload"],
                     "summary": "Upload nhiều ảnh/PDF chuẩn multipart/form-data (tối đa 50 MB)",
@@ -663,37 +657,77 @@ async fn openapi_spec_handler(State(state): State<AppState>) -> Json<Value> {
                         "200": { "description": "Kết quả phân tích từ OpenCode" }
                     }
                 }
-            },
-            "/chat": {
-                "post": {
-                    "tags": ["Simple Chat"],
-                    "summary": "Gọi nhanh bằng JSON đơn giản",
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["prompt"],
-                                    "properties": {
-                                        "model": { "type": "string", "example": default_model },
-                                        "prompt": { "type": "string", "example": "Viết hàm kiểm tra số nguyên tố bằng Rust" },
-                                        "images": {
-                                            "type": "array",
-                                            "items": { "type": "string" },
-                                            "description": "Tùy chọn: danh sách đường dẫn file local hoặc data:image/...;base64,..."
-                                        }
-                                    }
-                                }
+            }),
+        );
+    }
+
+    let chat_props = if supports_vision {
+        json!({
+            "model": { "type": "string", "example": default_model },
+            "prompt": { "type": "string", "example": "Viết hàm kiểm tra số nguyên tố bằng Rust" },
+            "images": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Tùy chọn: danh sách đường dẫn file local hoặc data:image/...;base64,..."
+            }
+        })
+    } else {
+        json!({
+            "model": { "type": "string", "example": default_model },
+            "prompt": { "type": "string", "example": "Viết hàm kiểm tra số nguyên tố bằng Rust" }
+        })
+    };
+
+    paths.insert(
+        "/chat".to_string(),
+        json!({
+            "post": {
+                "tags": ["Simple Chat"],
+                "summary": "Gọi nhanh bằng JSON đơn giản",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["prompt"],
+                                "properties": chat_props
                             }
                         }
-                    },
-                    "responses": {
-                        "200": { "description": "Trả về model, reply và duration_ms" }
                     }
+                },
+                "responses": {
+                    "200": { "description": "Trả về model, reply và duration_ms" }
                 }
             }
-        }
+        }),
+    );
+
+    Json(json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "OpenCode Local Bridge API",
+            "version": "0.8.1",
+            "description": format!(
+                "Local AI Gateway kết nối OpenCode (Model đang chọn: {} — {}). Made by Khoi Nguyen.",
+                default_model,
+                if supports_vision { "Hỗ trợ Vision / Ảnh" } else { "Chỉ hỗ trợ Text" }
+            )
+        },
+        "servers": [
+            { "url": server_url, "description": "Local OpenCode Bridge Server" }
+        ],
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Chỉ bắt buộc nếu bạn có đặt Bearer API Key trong Settings của app."
+                }
+            }
+        },
+        "security": [{ "BearerAuth": [] }],
+        "paths": Value::Object(paths)
     }))
 }
 
@@ -780,6 +814,14 @@ async fn simple_chat_handler(
         .model
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| state.active_model.read().unwrap().clone());
+
+    if !req.images.is_empty() && !is_vision_model(&model) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Model '{model}' không hỗ trợ input ảnh. Hãy chọn model có nhãn VISION (vd: opencode/deepseek-v4.1-flash-free, opencode/nemotron-3.5-super-vl-free)."),
+            "unsupported_modality",
+        );
+    }
 
     state.logs.push(format!(
         "POST /chat -> model={model} images={}",
@@ -897,6 +939,16 @@ async fn multipart_chat_handler(
     }
 
     let model = model_opt.unwrap_or_else(|| state.active_model.read().unwrap().clone());
+    if !uploaded_paths.is_empty() && !is_vision_model(&model) {
+        for p in &uploaded_paths {
+            let _ = fs::remove_file(p);
+        }
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Model '{model}' không hỗ trợ input ảnh/file Vision. Hãy chọn model có nhãn VISION (vd: opencode/deepseek-v4.1-flash-free, opencode/nemotron-3.5-super-vl-free)."),
+            "unsupported_modality",
+        );
+    }
     let file_strings: Vec<String> = uploaded_paths
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -964,6 +1016,13 @@ async fn openai_chat_handler(
         .unwrap_or_else(|| state.active_model.read().unwrap().clone());
 
     let (prompt, images) = extract_openai_prompt_and_images(&req.messages);
+    if !images.is_empty() && !is_vision_model(&model) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Model '{model}' không hỗ trợ input ảnh. Hãy chọn model có nhãn VISION."),
+            "unsupported_modality",
+        );
+    }
     state.logs.push(format!(
         "POST /v1/chat/completions -> model={model} images={} stream={}",
         images.len(),

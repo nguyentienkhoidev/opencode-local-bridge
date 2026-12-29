@@ -218,6 +218,13 @@ impl OpenCodeDesktopApp {
     fn select_model(&mut self, model: String) {
         self.default_model = model.clone();
         *self.active_model_shared.write().unwrap() = model.clone();
+        if !is_vision_model(&model) {
+            // Tự động chuyển khỏi tab cURL ảnh & xoá file đính kèm nếu model không hỗ trợ ảnh
+            if matches!(self.curl_kind, CurlKind::FormDataMulti | CurlKind::VisionOpenAI) {
+                self.curl_kind = CurlKind::OpenAI;
+            }
+            self.test_files.clear();
+        }
         self.logs.push(format!("Đã chọn model: {model}"));
     }
 
@@ -335,7 +342,11 @@ impl OpenCodeDesktopApp {
             return;
         }
 
-        let files = self.test_files.clone();
+        let files = if is_vision_model(&cfg.default_model) {
+            self.test_files.clone()
+        } else {
+            Vec::new()
+        };
         *busy = true;
         drop(busy);
         *self.test_reply.lock().unwrap() = "Đang gọi OpenCode...".to_string();
@@ -456,6 +467,8 @@ impl OpenCodeDesktopApp {
                 }
                 if is_vision_model(&self.default_model) {
                     badge(ui, "VISION", ACCENT_PURPLE);
+                } else {
+                    badge(ui, "TEXT ONLY", TEXT_MUTED);
                 }
                 if ui.button("Copy ID").clicked() {
                     ctx.copy_text(self.default_model.clone());
@@ -621,16 +634,34 @@ impl OpenCodeDesktopApp {
 
             ui.add_space(8.0);
 
-            // Format selector tabs
-            ui.horizontal_wrapped(|ui| {
-                for (kind, label) in [
+            // Format selector tabs (ẩn các tab gửi ảnh nếu model hiện tại chỉ hỗ trợ Text)
+            let supports_vision = is_vision_model(&self.default_model);
+            if !supports_vision
+                && matches!(self.curl_kind, CurlKind::FormDataMulti | CurlKind::VisionOpenAI)
+            {
+                self.curl_kind = CurlKind::OpenAI;
+            }
+
+            let curl_tabs: Vec<(CurlKind, &str)> = if supports_vision {
+                vec![
                     (CurlKind::FormDataMulti, "Form-Data (Nhiều Ảnh/File)"),
                     (CurlKind::OpenAI, "OpenAI Chat"),
                     (CurlKind::VisionOpenAI, "OpenAI Vision (Base64)"),
                     (CurlKind::SimpleChat, "Simple (/chat)"),
                     (CurlKind::StreamSSE, "Streaming SSE"),
                     (CurlKind::Health, "Health & Models"),
-                ] {
+                ]
+            } else {
+                vec![
+                    (CurlKind::OpenAI, "OpenAI Chat"),
+                    (CurlKind::SimpleChat, "Simple (/chat)"),
+                    (CurlKind::StreamSSE, "Streaming SSE"),
+                    (CurlKind::Health, "Health & Models"),
+                ]
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                for (kind, label) in curl_tabs {
                     let selected = self.curl_kind == kind;
                     if ui
                         .add(
@@ -823,125 +854,142 @@ impl OpenCodeDesktopApp {
     }
 
     fn render_playground_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let supports_vision = is_vision_model(&self.default_model);
+
         enterprise_card(ui, |ui| {
             ui.horizontal(|ui| {
+                let title = if supports_vision {
+                    "Playground — Test trực tiếp Text & Nhiều File/Ảnh"
+                } else {
+                    "Playground — Test trực tiếp Text"
+                };
                 ui.label(
-                    RichText::new("Playground — Test trực tiếp Text & Nhiều File/Ảnh")
+                    RichText::new(title)
                         .size(15.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     badge(ui, &self.default_model, ACCENT_BLUE);
-                    if is_vision_model(&self.default_model) {
+                    if supports_vision {
                         badge(ui, "VISION", ACCENT_PURPLE);
+                    } else {
+                        badge(ui, "TEXT ONLY", TEXT_MUTED);
                     }
                 });
             });
             ui.add_space(8.0);
 
-            // Multi-file attachment row (native disk picker + drag-and-drop + manual path)
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Thêm file/ảnh:").color(TEXT_MUTED));
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Chọn ảnh/file từ ổ...").strong().color(Color32::WHITE),
+            if supports_vision {
+                // Multi-file attachment row (native disk picker + drag-and-drop + manual path)
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Thêm file/ảnh:").color(TEXT_MUTED));
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Chọn ảnh/file từ ổ...").strong().color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_PURPLE)
+                            .corner_radius(CornerRadius::same(6)),
                         )
-                        .fill(ACCENT_PURPLE)
-                        .corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
-                    if let Some(paths) = rfd::FileDialog::new()
-                        .set_title("Chọn ảnh hoặc file PDF")
-                        .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
-                        .add_filter("Tất cả file", &["*"])
-                        .pick_files()
+                        .clicked()
                     {
-                        let mut added = 0;
-                        for p in paths {
-                            let s = p.to_string_lossy().to_string();
-                            if !self.test_files.contains(&s) {
-                                self.test_files.push(s);
-                                added += 1;
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .set_title("Chọn ảnh hoặc file PDF")
+                            .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
+                            .add_filter("Tất cả file", &["*"])
+                            .pick_files()
+                        {
+                            let mut added = 0;
+                            for p in paths {
+                                let s = p.to_string_lossy().to_string();
+                                if !self.test_files.contains(&s) {
+                                    self.test_files.push(s);
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
                             }
                         }
-                        if added > 0 {
-                            self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
-                        }
                     }
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.test_file_input)
-                        .hint_text("Hoặc kéo thả / dán đường dẫn...")
-                        .desired_width((ui.available_width() - 140.0).max(160.0)),
-                );
-                if ui.button("+ Thêm").clicked() {
-                    let p = self.test_file_input.trim().to_string();
-                    if !p.is_empty() {
-                        if !self.test_files.contains(&p) {
-                            self.test_files.push(p);
-                        }
-                        self.test_file_input.clear();
-                    } else if let Some(paths) = rfd::FileDialog::new()
-                        .set_title("Chọn ảnh hoặc file PDF")
-                        .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
-                        .add_filter("Tất cả file", &["*"])
-                        .pick_files()
-                    {
-                        let mut added = 0;
-                        for path in paths {
-                            let s = path.to_string_lossy().to_string();
-                            if !self.test_files.contains(&s) {
-                                self.test_files.push(s);
-                                added += 1;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.test_file_input)
+                            .hint_text("Hoặc kéo thả / dán đường dẫn...")
+                            .desired_width((ui.available_width() - 140.0).max(160.0)),
+                    );
+                    if ui.button("+ Thêm").clicked() {
+                        let p = self.test_file_input.trim().to_string();
+                        if !p.is_empty() {
+                            if !self.test_files.contains(&p) {
+                                self.test_files.push(p);
+                            }
+                            self.test_file_input.clear();
+                        } else if let Some(paths) = rfd::FileDialog::new()
+                            .set_title("Chọn ảnh hoặc file PDF")
+                            .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
+                            .add_filter("Tất cả file", &["*"])
+                            .pick_files()
+                        {
+                            let mut added = 0;
+                            for path in paths {
+                                let s = path.to_string_lossy().to_string();
+                                if !self.test_files.contains(&s) {
+                                    self.test_files.push(s);
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
                             }
                         }
-                        if added > 0 {
-                            self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
-                        }
                     }
-                }
-                if !self.test_files.is_empty() && ui.button("Xoá hết").clicked() {
-                    self.test_files.clear();
-                }
-            });
-
-            if !self.test_files.is_empty() {
-                ui.add_space(6.0);
-                let mut remove_idx: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, path) in self.test_files.iter().enumerate() {
-                        let short = PathBuf::from(path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.clone());
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(30, 41, 59))
-                            .stroke(Stroke::new(1.0_f32, ACCENT_PURPLE))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(short)
-                                            .size(11.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if ui
-                                        .add(egui::Button::new(RichText::new("✕").size(10.5).color(ACCENT_RED)).frame(false))
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            });
+                    if !self.test_files.is_empty() && ui.button("Xoá hết").clicked() {
+                        self.test_files.clear();
                     }
                 });
-                if let Some(i) = remove_idx {
-                    self.test_files.remove(i);
+
+                if !self.test_files.is_empty() {
+                    ui.add_space(6.0);
+                    let mut remove_idx: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, path) in self.test_files.iter().enumerate() {
+                            let short = PathBuf::from(path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.clone());
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(30, 41, 59))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_PURPLE))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(short)
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        if ui
+                                            .add(egui::Button::new(RichText::new("✕").size(10.5).color(ACCENT_RED)).frame(false))
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    if let Some(i) = remove_idx {
+                        self.test_files.remove(i);
+                    }
                 }
+            } else {
+                ui.label(
+                    RichText::new("Model đang chọn chỉ hỗ trợ Text. Hãy chuyển sang model có nhãn VISION (vd: deepseek-v4.1-flash-free, nemotron-3.5-super-vl-free) để mở tính năng gửi ảnh.")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
             }
 
             ui.add_space(8.0);
@@ -1201,22 +1249,26 @@ impl eframe::App for OpenCodeDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let is_running = self.server.is_some();
 
-        // Kéo thả nhiều file vào cửa sổ app -> tự gắn vào Playground
+        // Kéo thả nhiều file vào cửa sổ app -> tự gắn vào Playground (chỉ khi model hỗ trợ Vision)
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            let mut added = 0;
-            for file in dropped {
-                if let Some(path) = file.path {
-                    let s = path.to_string_lossy().to_string();
-                    if !self.test_files.contains(&s) {
-                        self.test_files.push(s);
-                        added += 1;
+            if !is_vision_model(&self.default_model) {
+                self.set_toast("Model hiện tại không hỗ trợ ảnh — hãy chọn model có nhãn VISION!");
+            } else {
+                let mut added = 0;
+                for file in dropped {
+                    if let Some(path) = file.path {
+                        let s = path.to_string_lossy().to_string();
+                        if !self.test_files.contains(&s) {
+                            self.test_files.push(s);
+                            added += 1;
+                        }
                     }
                 }
-            }
-            if added > 0 {
-                self.active_tab = ActiveTab::Playground;
-                self.set_toast(format!("✓ Đã đính kèm thêm {added} file vào Playground"));
+                if added > 0 {
+                    self.active_tab = ActiveTab::Playground;
+                    self.set_toast(format!("✓ Đã đính kèm thêm {added} file vào Playground"));
+                }
             }
         }
 
@@ -1366,10 +1418,15 @@ impl eframe::App for OpenCodeDesktopApp {
                 );
                 ui.add_space(6.0);
 
+                let playground_title = if is_vision_model(&self.default_model) {
+                    "💬  Playground (Ảnh)"
+                } else {
+                    "💬  Playground"
+                };
                 for (tab, title) in [
                     (ActiveTab::Gateway, "⚡  Gateway & cURL"),
                     (ActiveTab::Vibecode, "🔌  Cline & Swagger"),
-                    (ActiveTab::Playground, "💬  Playground (Ảnh)"),
+                    (ActiveTab::Playground, playground_title),
                     (ActiveTab::Settings, "⚙  Settings"),
                     (ActiveTab::Logs, "📜  Live Logs"),
                 ] {
