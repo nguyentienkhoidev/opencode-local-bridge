@@ -698,19 +698,67 @@ impl OpenCodeDesktopApp {
             });
             ui.add_space(8.0);
 
-            // Multi-file attachment row
+            // Multi-file attachment row (native disk picker + drag-and-drop + manual path)
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Thêm file/ảnh:").color(TEXT_MUTED));
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Chọn ảnh/file từ ổ...").strong().color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_PURPLE)
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .set_title("Chọn ảnh hoặc file PDF")
+                        .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
+                        .add_filter("Tất cả file", &["*"])
+                        .pick_files()
+                    {
+                        let mut added = 0;
+                        for p in paths {
+                            let s = p.to_string_lossy().to_string();
+                            if !self.test_files.contains(&s) {
+                                self.test_files.push(s);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
+                        }
+                    }
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.test_file_input)
-                        .hint_text("Kéo thả nhiều file ảnh/PDF vào cửa sổ app, hoặc dán đường dẫn rồi bấm Thêm...")
-                        .desired_width(ui.available_width() - 140.0),
+                        .hint_text("Hoặc kéo thả / dán đường dẫn...")
+                        .desired_width((ui.available_width() - 140.0).max(160.0)),
                 );
                 if ui.button("+ Thêm").clicked() {
                     let p = self.test_file_input.trim().to_string();
-                    if !p.is_empty() && !self.test_files.contains(&p) {
-                        self.test_files.push(p);
+                    if !p.is_empty() {
+                        if !self.test_files.contains(&p) {
+                            self.test_files.push(p);
+                        }
                         self.test_file_input.clear();
+                    } else if let Some(paths) = rfd::FileDialog::new()
+                        .set_title("Chọn ảnh hoặc file PDF")
+                        .add_filter("Ảnh & PDF", &["png", "jpg", "jpeg", "webp", "gif", "pdf"])
+                        .add_filter("Tất cả file", &["*"])
+                        .pick_files()
+                    {
+                        let mut added = 0;
+                        for path in paths {
+                            let s = path.to_string_lossy().to_string();
+                            if !self.test_files.contains(&s) {
+                                self.test_files.push(s);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.set_toast(format!("✓ Đã chọn {added} file từ ổ đĩa"));
+                        }
                     }
                 }
                 if !self.test_files.is_empty() && ui.button("Xoá hết").clicked() {
