@@ -274,6 +274,9 @@ pub async fn start_server(
         .route("/openapi.json", get(openapi_spec_handler))
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
+        .route("/api/v0/models", get(lmstudio_models_handler))
+        .route("/api/v1/models", get(lmstudio_models_handler))
+        .route("/api/v0/chat/completions", post(openai_chat_handler))
         .route("/chat", post(simple_chat_handler))
         .route("/chat/upload", post(multipart_chat_handler))
         .route("/v1/chat/upload", post(multipart_chat_handler))
@@ -762,6 +765,39 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "vision_supported": is_vision_model(&current_default),
         "attach_url": state.config.attach_url,
     }))
+}
+
+async fn lmstudio_models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    let active_model = state.active_model.read().unwrap().clone();
+    let list = list_opencode_models(&state.config.opencode_bin)
+        .await
+        .unwrap_or_else(|_| vec![active_model.clone()]);
+
+    let data: Vec<Value> = list
+        .into_iter()
+        .map(|id| {
+            let vision = is_vision_model(&id);
+            json!({
+                "id": id,
+                "object": "model",
+                "type": if vision { "vlm" } else { "llm" },
+                "publisher": "opencode",
+                "arch": "opencode",
+                "compatibility_type": "openai",
+                "quantization": "cloud",
+                "state": "loaded",
+                "max_context_length": 131072,
+                "loaded_context_length": 131072,
+                "capabilities": if vision { json!(["tool_use", "vision"]) } else { json!(["tool_use"]) }
+            })
+        })
+        .collect();
+
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 async fn models_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
