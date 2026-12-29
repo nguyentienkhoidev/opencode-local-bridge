@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
+        Html, IntoResponse, Response,
     },
     routing::{get, post},
     Json, Router,
@@ -268,6 +268,10 @@ pub async fn start_server(
         .allow_headers(Any);
 
     let app = Router::new()
+        .route("/", get(swagger_ui_handler))
+        .route("/docs", get(swagger_ui_handler))
+        .route("/swagger", get(swagger_ui_handler))
+        .route("/openapi.json", get(openapi_spec_handler))
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/chat", post(simple_chat_handler))
@@ -345,7 +349,23 @@ pub async fn invoke_opencode(
         ));
     }
 
-    let (attach_files, temp_files) = prepare_image_files(&config.workdir, raw_images)?;
+    let (mut attach_files, mut temp_files) = prepare_image_files(&config.workdir, raw_images)?;
+
+    // An toàn cho Cline / Vibecode trên Windows (tránh giới hạn 32KB command-line):
+    // Nếu prompt dài (> 12KB), ghi ra file tạm và gắn qua --file
+    let cli_prompt = if prompt.len() > 12_000 {
+        let prompt_file = config
+            .workdir
+            .join(format!("prompt_{}.md", Uuid::new_v4()));
+        fs::write(&prompt_file, prompt)
+            .map_err(|e| format!("Không ghi được file prompt tạm: {e}"))?;
+        attach_files.push(prompt_file.clone());
+        temp_files.push(prompt_file);
+        "Read the attached prompt markdown file and respond directly and accurately to the user's latest request."
+            .to_string()
+    } else {
+        prompt.to_string()
+    };
 
     let resolved = resolve_opencode_bin(&config.opencode_bin);
     let mut cmd = new_opencode_cmd(&resolved);
@@ -365,7 +385,7 @@ pub async fn invoke_opencode(
         cmd.arg("--file").arg(file_path);
     }
 
-    cmd.arg(prompt)
+    cmd.arg(&cli_prompt)
         .current_dir(&config.workdir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -487,6 +507,194 @@ fn error_response(status: StatusCode, msg: impl Into<String>, err_type: &str) ->
         }),
     )
         .into_response()
+}
+
+async fn swagger_ui_handler() -> Html<&'static str> {
+    Html(
+        r#"<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenCode Local Bridge — Swagger OpenAPI Docs</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  <style>
+    body { margin: 0; background: #0d1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    .topbar { background: #11161e !important; border-bottom: 1px solid #2a3241; }
+    .swagger-ui { background: #ffffff; min-height: 100vh; }
+    .banner {
+      background: linear-gradient(90deg, #0d1117, #162238);
+      color: #e6edf3;
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #2a3241;
+      font-size: 13px;
+    }
+    .banner strong { color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <div><strong>OpenCode Local Bridge v0.8</strong> — Enterprise Local AI Gateway &amp; Cline/OpenAI-Compatible API</div>
+    <div>Made by <strong>Khoi Nguyen</strong></div>
+  </div>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.onload = () => {
+      window.ui = SwaggerUIBundle({
+        url: '/openapi.json',
+        dom_id: '#swagger-ui',
+        deepLinking: true,
+        persistAuthorization: true,
+        presets: [SwaggerUIBundle.presets.apis]
+      });
+    };
+  </script>
+</body>
+</html>"#,
+    )
+}
+
+async fn openapi_spec_handler(State(state): State<AppState>) -> Json<Value> {
+    let default_model = state.active_model.read().unwrap().clone();
+    let server_url = format!("http://{}:{}", state.config.host, state.config.port);
+
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "OpenCode Local Bridge API",
+            "version": "0.8.0",
+            "description": "Local AI Gateway kết nối OpenCode (hỗ trợ Cline / Roo Code / Continue chuẩn OpenAI API và upload nhiều file/ảnh qua multipart/form-data). Made by Khoi Nguyen."
+        },
+        "servers": [
+            { "url": server_url, "description": "Local OpenCode Bridge Server" }
+        ],
+        "components": {
+            "securitySchemes": {
+                "BearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Chỉ bắt buộc nếu bạn có đặt Bearer API Key trong Settings của app."
+                }
+            }
+        },
+        "security": [{ "BearerAuth": [] }],
+        "paths": {
+            "/health": {
+                "get": {
+                    "tags": ["System"],
+                    "summary": "Kiểm tra trạng thái server & OpenCode Engine",
+                    "responses": {
+                        "200": { "description": "Trạng thái server, phiên bản OpenCode và model đang chọn" }
+                    }
+                }
+            },
+            "/v1/models": {
+                "get": {
+                    "tags": ["OpenAI Compatible (Cline / Vibecode)"],
+                    "summary": "Lấy danh sách model khả dụng chuẩn OpenAI",
+                    "responses": {
+                        "200": { "description": "Danh sách model OpenAI format" }
+                    }
+                }
+            },
+            "/v1/chat/completions": {
+                "post": {
+                    "tags": ["OpenAI Compatible (Cline / Vibecode)"],
+                    "summary": "Chat Completions chuẩn OpenAI (hỗ trợ Cline, Roo Code, Vision base64 & SSE Stream)",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["messages"],
+                                    "properties": {
+                                        "model": { "type": "string", "example": default_model },
+                                        "stream": { "type": "boolean", "default": false },
+                                        "messages": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "role": { "type": "string", "example": "user" },
+                                                    "content": { "type": "string", "example": "Xin chào, trả lời ngắn gọn bằng tiếng Việt" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Phản hồi chuẩn OpenAI chat.completion hoặc SSE stream" }
+                    }
+                }
+            },
+            "/chat/upload": {
+                "post": {
+                    "tags": ["Vision & Multi-File Upload"],
+                    "summary": "Upload nhiều ảnh/PDF chuẩn multipart/form-data (tối đa 50 MB)",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["prompt"],
+                                    "properties": {
+                                        "model": { "type": "string", "example": default_model },
+                                        "prompt": { "type": "string", "example": "Phân tích các ảnh/file đính kèm bằng tiếng Việt" },
+                                        "files": {
+                                            "type": "array",
+                                            "items": { "type": "string", "format": "binary" },
+                                            "description": "Chọn 1 hoặc nhiều file ảnh (.png, .jpg, .webp) hoặc PDF"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Kết quả phân tích từ OpenCode" }
+                    }
+                }
+            },
+            "/chat": {
+                "post": {
+                    "tags": ["Simple Chat"],
+                    "summary": "Gọi nhanh bằng JSON đơn giản",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["prompt"],
+                                    "properties": {
+                                        "model": { "type": "string", "example": default_model },
+                                        "prompt": { "type": "string", "example": "Viết hàm kiểm tra số nguyên tố bằng Rust" },
+                                        "images": {
+                                            "type": "array",
+                                            "items": { "type": "string" },
+                                            "description": "Tùy chọn: danh sách đường dẫn file local hoặc data:image/...;base64,..."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Trả về model, reply và duration_ms" }
+                    }
+                }
+            }
+        }
+    }))
 }
 
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {

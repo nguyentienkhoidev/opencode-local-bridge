@@ -85,7 +85,19 @@ curl -X POST http://127.0.0.1:8787/chat \
   }'
 ```
 
-### 4. Kiểm tra trạng thái & danh sách model
+### 4. Swagger UI & OpenAPI 3.1
+Khi server đang chạy, mở trực tiếp trên trình duyệt (hoặc bấm nút **Swagger /docs** ngay trên thanh tiêu đề của app):
+- **Swagger UI:** `http://127.0.0.1:8787/docs` *(hỗ trợ "Try it out", upload nhiều file ảnh/PDF trực tiếp)*
+- **OpenAPI JSON:** `http://127.0.0.1:8787/openapi.json`
+
+### 5. Kết nối Vibecode (Cline / Roo Code / Continue / Cursor)
+Mở **Settings (`⚙`)** của Cline hoặc Roo Code và điền:
+- **API Provider:** `OpenAI Compatible`
+- **Base URL:** `http://127.0.0.1:8787/v1`
+- **API Key:** `opencode-local` *(hoặc Bearer Key bạn đặt trong app)*
+- **Model ID:** `opencode/deepseek-v4.1-flash-free` *(hoặc bất kỳ model nào trong danh sách)*
+
+### 6. Kiểm tra trạng thái & danh sách model
 ```bash
 curl http://127.0.0.1:8787/health
 curl http://127.0.0.1:8787/v1/models

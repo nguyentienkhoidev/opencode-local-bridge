@@ -37,6 +37,7 @@ const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 #[derive(PartialEq, Clone, Copy)]
 enum ActiveTab {
     Gateway,
+    Vibecode,
     Playground,
     Settings,
     Logs,
@@ -680,6 +681,147 @@ impl OpenCodeDesktopApp {
         });
     }
 
+    fn render_vibecode_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let base_v1 = format!("{}/v1", self.current_base_url());
+        let swagger_url = format!("{}/docs", self.current_base_url());
+        let model = self.default_model.clone();
+        let api_key_display = if self.api_key.trim().is_empty() {
+            "opencode-local".to_string()
+        } else {
+            self.api_key.trim().to_string()
+        };
+
+        // Card 1: Cline / Roo Code / Continue Quick Connect
+        enterprise_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Kết nối Vibecode (Cline / Roo Code / Continue / Cursor)")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    badge(ui, "OPENAI COMPATIBLE", ACCENT_GREEN);
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Mở cài đặt (⚙) của Cline / Roo Code trong VS Code hoặc Antigravity IDE, chọn API Provider là 'OpenAI Compatible' rồi dán 3 thông số dưới đây:")
+                    .size(12.2)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+
+            egui::Grid::new("cline_connect_grid")
+                .num_columns(3)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("1. API Provider").color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new("OpenAI Compatible")
+                            .strong()
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.label("");
+                    ui.end_row();
+
+                    ui.label(RichText::new("2. Base URL").color(TEXT_MUTED));
+                    ui.label(RichText::new(&base_v1).monospace().color(TEXT_PRIMARY));
+                    if ui.button("Copy Base URL").clicked() {
+                        ctx.copy_text(base_v1.clone());
+                        self.set_toast("✓ Đã copy Base URL cho Cline");
+                    }
+                    ui.end_row();
+
+                    ui.label(RichText::new("3. API Key").color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(&api_key_display)
+                            .monospace()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui.button("Copy API Key").clicked() {
+                        ctx.copy_text(api_key_display.clone());
+                        self.set_toast("✓ Đã copy API Key cho Cline");
+                    }
+                    ui.end_row();
+
+                    ui.label(RichText::new("4. Model ID").color(TEXT_MUTED));
+                    ui.label(RichText::new(&model).monospace().color(ACCENT_GREEN));
+                    if ui.button("Copy Model ID").clicked() {
+                        ctx.copy_text(model.clone());
+                        self.set_toast("✓ Đã copy Model ID cho Cline");
+                    }
+                    ui.end_row();
+                });
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Lưu ý: Hỗ trợ prompt rất dài (tự động chuyển qua file tạm khi >12KB để không bị lỗi giới hạn dòng lệnh trên Windows) và hỗ trợ gửi ảnh UI cho model có nhãn VISION.")
+                    .size(11.8)
+                    .color(TEXT_MUTED),
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Swagger OpenAPI Interactive Docs
+        enterprise_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Swagger UI & OpenAPI 3.1 Specification")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Mở Swagger UI (/docs)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(160.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        if self.server.is_none() {
+                            self.toggle_server();
+                        }
+                        let _ = webbrowser::open(&swagger_url);
+                        self.set_toast("✓ Đã mở Swagger UI trên trình duyệt");
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Test trực tiếp toàn bộ API (bao gồm upload nhiều file/ảnh form-data, OpenAI chat completions, health, models) ngay trên trình duyệt:")
+                    .size(12.2)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Swagger UI:").color(TEXT_MUTED));
+                ui.label(RichText::new(&swagger_url).monospace().color(ACCENT_CYAN));
+                if ui.button("Copy").clicked() {
+                    ctx.copy_text(swagger_url.clone());
+                    self.set_toast("✓ Đã copy link Swagger UI");
+                }
+            });
+            let spec_url = format!("{}/openapi.json", self.current_base_url());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("OpenAPI JSON:").color(TEXT_MUTED));
+                ui.label(RichText::new(&spec_url).monospace().color(TEXT_PRIMARY));
+                if ui.button("Copy").clicked() {
+                    ctx.copy_text(spec_url);
+                    self.set_toast("✓ Đã copy link OpenAPI JSON");
+                }
+            });
+        });
+    }
+
     fn render_playground_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         enterprise_card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1157,6 +1299,24 @@ impl eframe::App for OpenCodeDesktopApp {
                         {
                             self.toggle_server();
                         }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Swagger /docs").color(TEXT_PRIMARY),
+                                )
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(115.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            if self.server.is_none() {
+                                self.toggle_server();
+                            }
+                            let url = format!("{}/docs", self.current_base_url());
+                            let _ = webbrowser::open(&url);
+                            self.set_toast("✓ Đã mở Swagger UI trên trình duyệt");
+                        }
                     });
                 });
             });
@@ -1172,7 +1332,7 @@ impl eframe::App for OpenCodeDesktopApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("OpenCode Local Bridge v0.7 · Lightweight Auto-Engine · macOS & Windows")
+                        RichText::new("OpenCode Local Bridge v0.8 · Vibecode / Cline · Swagger OpenAPI · macOS & Windows")
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -1208,6 +1368,7 @@ impl eframe::App for OpenCodeDesktopApp {
 
                 for (tab, title) in [
                     (ActiveTab::Gateway, "⚡  Gateway & cURL"),
+                    (ActiveTab::Vibecode, "🔌  Cline & Swagger"),
                     (ActiveTab::Playground, "💬  Playground (Ảnh)"),
                     (ActiveTab::Settings, "⚙  Settings"),
                     (ActiveTab::Logs, "📜  Live Logs"),
@@ -1332,6 +1493,7 @@ impl eframe::App for OpenCodeDesktopApp {
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                     ActiveTab::Gateway => self.render_gateway_tab(ui, ctx),
+                    ActiveTab::Vibecode => self.render_vibecode_tab(ui, ctx),
                     ActiveTab::Playground => self.render_playground_tab(ui, ctx),
                     ActiveTab::Settings => self.render_settings_tab(ui, ctx),
                     ActiveTab::Logs => self.render_logs_tab(ui, ctx),
