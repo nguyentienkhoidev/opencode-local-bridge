@@ -6,8 +6,9 @@ mod server;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use engine::{download_and_install_opencode, find_existing_opencode, DownloadStatus};
 use server::{
-    invoke_opencode, is_vision_model, list_opencode_models, resolve_opencode_bin, start_server,
-    BridgeConfig, LogBuffer, ServerHandle,
+    invoke_opencode, is_vision_model, list_opencode_models, load_opencode_mcp_config,
+    resolve_opencode_bin, save_opencode_mcp_config, start_server, BridgeConfig, LogBuffer,
+    McpServerEntry, ServerHandle,
 };
 use std::{
     fs,
@@ -38,6 +39,7 @@ const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 enum ActiveTab {
     Gateway,
     Vibecode,
+    McpTools,
     Playground,
     Settings,
     Logs,
@@ -47,6 +49,7 @@ enum ActiveTab {
 enum CurlKind {
     FormDataMulti,
     OpenAI,
+    ToolCalling,
     VisionOpenAI,
     SimpleChat,
     StreamSSE,
@@ -91,6 +94,12 @@ struct OpenCodeDesktopApp {
     // Engine auto-download state
     download_status: Arc<Mutex<DownloadStatus>>,
 
+    // MCP servers managed in <workdir>/opencode.json
+    mcp_servers: Vec<McpServerEntry>,
+    new_mcp_name: String,
+    new_mcp_kind: String,
+    new_mcp_target: String,
+
     // Toast feedback
     toast: Option<(String, Instant)>,
 }
@@ -117,6 +126,7 @@ impl OpenCodeDesktopApp {
 
         let cfg = BridgeConfig::default();
         let active_model_shared = Arc::new(RwLock::new(cfg.default_model.clone()));
+        let mcp_servers = load_opencode_mcp_config(&cfg.workdir);
 
         let app = Self {
             rt,
@@ -150,6 +160,10 @@ impl OpenCodeDesktopApp {
             test_busy: Arc::new(Mutex::new(false)),
             test_semaphore: Arc::new(Semaphore::new(1)),
             download_status: Arc::new(Mutex::new(DownloadStatus::default())),
+            mcp_servers,
+            new_mcp_name: String::new(),
+            new_mcp_kind: "local".to_string(),
+            new_mcp_target: String::new(),
             toast: None,
         };
 
@@ -403,6 +417,9 @@ impl OpenCodeDesktopApp {
             CurlKind::OpenAI => format!(
                 "curl -X POST {base}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{auth_line}  -d '{{\n    \"model\": \"{model}\",\n    \"messages\": [\n      {{\"role\": \"user\", \"content\": \"Xin chào, hãy trả lời bằng tiếng Việt\"}}\n    ]\n  }}'"
             ),
+            CurlKind::ToolCalling => format!(
+                "curl -X POST {base}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{auth_line}  -d '{{\n    \"model\": \"{model}\",\n    \"messages\": [{{\"role\": \"user\", \"content\": \"Thời tiết Hà Nội hôm nay thế nào?\"}}],\n    \"tools\": [{{\n      \"type\": \"function\",\n      \"function\": {{\n        \"name\": \"get_weather\",\n        \"description\": \"Lấy thời tiết hiện tại theo thành phố\",\n        \"parameters\": {{\n          \"type\": \"object\",\n          \"properties\": {{\"city\": {{\"type\": \"string\"}}}},\n          \"required\": [\"city\"]\n        }}\n      }}\n    }}]\n  }}'"
+            ),
             CurlKind::VisionOpenAI => format!(
                 "curl -X POST {base}/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n{auth_line}  -d '{{\n    \"model\": \"{model}\",\n    \"messages\": [\n      {{\n        \"role\": \"user\",\n        \"content\": [\n          {{\"type\": \"text\", \"text\": \"Mô tả ảnh này bằng tiếng Việt\"}},\n          {{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/png;base64,<BASE64_DATA>\"}}}}\n        ]\n      }}\n    ]\n  }}'"
             ),
@@ -646,6 +663,7 @@ impl OpenCodeDesktopApp {
                 vec![
                     (CurlKind::FormDataMulti, "Form-Data (Nhiều Ảnh/File)"),
                     (CurlKind::OpenAI, "OpenAI Chat"),
+                    (CurlKind::ToolCalling, "Tool Calling"),
                     (CurlKind::VisionOpenAI, "OpenAI Vision (Base64)"),
                     (CurlKind::SimpleChat, "Simple (/chat)"),
                     (CurlKind::StreamSSE, "Streaming SSE"),
@@ -654,6 +672,7 @@ impl OpenCodeDesktopApp {
             } else {
                 vec![
                     (CurlKind::OpenAI, "OpenAI Chat"),
+                    (CurlKind::ToolCalling, "Tool Calling"),
                     (CurlKind::SimpleChat, "Simple (/chat)"),
                     (CurlKind::StreamSSE, "Streaming SSE"),
                     (CurlKind::Health, "Health & Models"),
@@ -850,6 +869,201 @@ impl OpenCodeDesktopApp {
                     self.set_toast("✓ Đã copy link OpenAPI JSON");
                 }
             });
+        });
+    }
+
+    fn render_mcp_tools_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mcp_url = format!("{}/mcp", self.current_base_url());
+        let mcp_config_json = format!(
+            "{{\n  \"mcpServers\": {{\n    \"opencode-local-bridge\": {{\n      \"url\": \"{mcp_url}\"\n    }}\n  }}\n}}"
+        );
+
+        // Card 1: Expose Bridge as an MCP Server
+        enterprise_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("1. Kết nối Bridge như một MCP Server (JSON-RPC 2.0)")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Copy MCP Config JSON")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        ctx.copy_text(mcp_config_json.clone());
+                        self.set_toast("✓ Đã copy cấu hình MCP JSON");
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Dán vào Antigravity, Cursor, Claude Desktop hoặc bất kỳ MCP Client nào hỗ trợ Streamable HTTP MCP:")
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("MCP Endpoint:").color(TEXT_MUTED));
+                ui.label(RichText::new(&mcp_url).monospace().color(ACCENT_CYAN));
+                if ui.button("Copy URL").clicked() {
+                    ctx.copy_text(mcp_url.clone());
+                    self.set_toast("✓ Đã copy MCP Endpoint URL");
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tools có sẵn:").color(TEXT_MUTED));
+                badge(ui, "opencode_chat", ACCENT_GREEN);
+                badge(ui, "opencode_list_models", ACCENT_BLUE);
+                if is_vision_model(&self.default_model) {
+                    badge(ui, "opencode_analyze_files", ACCENT_PURPLE);
+                }
+            });
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(BG_CODE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut mcp_config_json.as_str())
+                            .font(FontId::monospace(12.0))
+                            .text_color(Color32::from_rgb(165, 214, 255))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6)
+                            .frame(false),
+                    );
+                });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Manage External MCP Servers inside OpenCode (<workdir>/opencode.json)
+        enterprise_card(ui, |ui| {
+            ui.label(
+                RichText::new("2. Gắn thêm MCP Server ngoài cho OpenCode dùng (opencode.json)")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Lưu tự động vào {}/opencode.json — OpenCode sẽ tự gọi các MCP tool này khi xử lý prompt.",
+                    self.workdir
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_mcp_name)
+                        .hint_text("Tên (vd: github, db)")
+                        .desired_width(130.0),
+                );
+                egui::ComboBox::from_id_salt("mcp_kind_picker")
+                    .width(90.0)
+                    .selected_text(&self.new_mcp_kind)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.new_mcp_kind, "local".to_string(), "local");
+                        ui.selectable_value(&mut self.new_mcp_kind, "remote".to_string(), "remote");
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_mcp_target)
+                        .hint_text(if self.new_mcp_kind == "remote" {
+                            "URL (vd: https://example.com/mcp)"
+                        } else {
+                            "Lệnh (vd: npx -y @modelcontextprotocol/server-filesystem .)"
+                        })
+                        .desired_width((ui.available_width() - 95.0).max(200.0)),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("+ Thêm").strong().color(Color32::WHITE))
+                            .fill(ACCENT_GREEN)
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    let name = self.new_mcp_name.trim().to_string();
+                    let target = self.new_mcp_target.trim().to_string();
+                    if !name.is_empty() && !target.is_empty() {
+                        self.mcp_servers.push(McpServerEntry {
+                            name,
+                            kind: self.new_mcp_kind.clone(),
+                            target,
+                            enabled: true,
+                        });
+                        self.new_mcp_name.clear();
+                        self.new_mcp_target.clear();
+                        let wd = PathBuf::from(self.workdir.trim());
+                        match save_opencode_mcp_config(&wd, &self.mcp_servers) {
+                            Ok(()) => self.set_toast("✓ Đã lưu MCP vào opencode.json"),
+                            Err(e) => self.set_toast(e),
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+
+            if self.mcp_servers.is_empty() {
+                ui.label(
+                    RichText::new("Chưa gắn MCP Server ngoài nào. Bạn có thể thêm ở dòng trên.")
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                let mut changed = false;
+                let mut remove_idx: Option<usize> = None;
+                for (i, entry) in self.mcp_servers.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut entry.enabled, "").changed() {
+                            changed = true;
+                        }
+                        badge(
+                            ui,
+                            if entry.kind == "remote" { "REMOTE" } else { "LOCAL" },
+                            ACCENT_BLUE,
+                        );
+                        ui.label(RichText::new(&entry.name).strong().color(TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(&entry.target)
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Xoá").clicked() {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    self.mcp_servers.remove(idx);
+                    changed = true;
+                }
+                if changed {
+                    let wd = PathBuf::from(self.workdir.trim());
+                    match save_opencode_mcp_config(&wd, &self.mcp_servers) {
+                        Ok(()) => self.set_toast("✓ Đã cập nhật opencode.json"),
+                        Err(e) => self.set_toast(e),
+                    }
+                }
+            }
         });
     }
 
@@ -1384,7 +1598,7 @@ impl eframe::App for OpenCodeDesktopApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("OpenCode Local Bridge v0.8 · Vibecode / Cline · Swagger OpenAPI · macOS & Windows")
+                        RichText::new("OpenCode Local Bridge v0.9 · Tool Calling · MCP · Cline · Swagger · macOS & Windows")
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -1426,6 +1640,7 @@ impl eframe::App for OpenCodeDesktopApp {
                 for (tab, title) in [
                     (ActiveTab::Gateway, "⚡  Gateway & cURL"),
                     (ActiveTab::Vibecode, "🔌  Cline & Swagger"),
+                    (ActiveTab::McpTools, "🧩  MCP & Tools"),
                     (ActiveTab::Playground, playground_title),
                     (ActiveTab::Settings, "⚙  Settings"),
                     (ActiveTab::Logs, "📜  Live Logs"),
@@ -1551,6 +1766,7 @@ impl eframe::App for OpenCodeDesktopApp {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                     ActiveTab::Gateway => self.render_gateway_tab(ui, ctx),
                     ActiveTab::Vibecode => self.render_vibecode_tab(ui, ctx),
+                    ActiveTab::McpTools => self.render_mcp_tools_tab(ui, ctx),
                     ActiveTab::Playground => self.render_playground_tab(ui, ctx),
                     ActiveTab::Settings => self.render_settings_tab(ui, ctx),
                     ActiveTab::Logs => self.render_logs_tab(ui, ctx),

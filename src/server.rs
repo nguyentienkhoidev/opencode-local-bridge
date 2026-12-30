@@ -212,18 +212,136 @@ struct SimpleChatResponse {
     duration_ms: u128,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct McpServerEntry {
+    pub name: String,
+    pub kind: String, // "local" | "remote"
+    pub target: String, // command string (local) or URL (remote)
+    pub enabled: bool,
+}
+
+pub fn load_opencode_mcp_config(workdir: &PathBuf) -> Vec<McpServerEntry> {
+    let cfg_path = workdir.join("opencode.json");
+    let Ok(text) = fs::read_to_string(&cfg_path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(mcp_obj) = v.get("mcp").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (name, spec) in mcp_obj {
+        let kind = spec
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("local")
+            .to_string();
+        let enabled = spec.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+        let target = if kind == "remote" {
+            spec.get("url")
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            spec.get("command")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default()
+        };
+        out.push(McpServerEntry {
+            name: name.clone(),
+            kind,
+            target,
+            enabled,
+        });
+    }
+    out
+}
+
+pub fn save_opencode_mcp_config(workdir: &PathBuf, entries: &[McpServerEntry]) -> Result<(), String> {
+    fs::create_dir_all(workdir)
+        .map_err(|e| format!("Không tạo được thư mục {:?}: {e}", workdir))?;
+    let mut mcp_map = serde_json::Map::new();
+    for e in entries {
+        let name = e.name.trim();
+        let target = e.target.trim();
+        if name.is_empty() || target.is_empty() {
+            continue;
+        }
+        if e.kind == "remote" {
+            mcp_map.insert(
+                name.to_string(),
+                json!({
+                    "type": "remote",
+                    "url": target,
+                    "enabled": e.enabled
+                }),
+            );
+        } else {
+            let cmd_parts: Vec<String> = target
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            mcp_map.insert(
+                name.to_string(),
+                json!({
+                    "type": "local",
+                    "command": cmd_parts,
+                    "enabled": e.enabled
+                }),
+            );
+        }
+    }
+
+    let doc = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": Value::Object(mcp_map)
+    });
+    let pretty = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("Lỗi serialize opencode.json: {e}"))?;
+    fs::write(workdir.join("opencode.json"), pretty)
+        .map_err(|e| format!("Không ghi được opencode.json: {e}"))?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct OpenAIChatRequest {
     model: Option<String>,
     messages: Vec<OpenAIMessage>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct OpenAIMessage {
     role: String,
+    #[serde(default)]
     content: Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ParsedToolCall {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
 }
 
 #[derive(Serialize)]
@@ -273,6 +391,7 @@ pub async fn start_server(
         .route("/swagger", get(swagger_ui_handler))
         .route("/openapi.json", get(openapi_spec_handler))
         .route("/health", get(health_handler))
+        .route("/mcp", post(mcp_jsonrpc_handler))
         .route("/v1/models", get(models_handler))
         .route("/api/v0/models", get(lmstudio_models_handler))
         .route("/api/v1/models", get(lmstudio_models_handler))
@@ -706,13 +825,42 @@ async fn openapi_spec_handler(State(state): State<AppState>) -> Json<Value> {
         }),
     );
 
+    paths.insert(
+        "/mcp".to_string(),
+        json!({
+            "post": {
+                "tags": ["MCP Server (Model Context Protocol)"],
+                "summary": "MCP Streamable HTTP JSON-RPC 2.0 (initialize, tools/list, tools/call)",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "jsonrpc": { "type": "string", "example": "2.0" },
+                                    "id": { "type": "integer", "example": 1 },
+                                    "method": { "type": "string", "example": "tools/list" },
+                                    "params": { "type": "object", "example": {} }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Phản hồi chuẩn MCP JSON-RPC 2.0" }
+                }
+            }
+        }),
+    );
+
     Json(json!({
         "openapi": "3.0.3",
         "info": {
             "title": "OpenCode Local Bridge API",
-            "version": "0.8.1",
+            "version": "0.9.0",
             "description": format!(
-                "Local AI Gateway kết nối OpenCode (Model đang chọn: {} — {}). Made by Khoi Nguyen.",
+                "Local AI Gateway kết nối OpenCode — Hỗ trợ OpenAI Tool Calling, MCP Server (/mcp), Cline/Vibecode & Upload nhiều ảnh (Model đang chọn: {} — {}). Made by Khoi Nguyen.",
                 default_model,
                 if supports_vision { "Hỗ trợ Vision / Ảnh" } else { "Chỉ hỗ trợ Text" }
             )
@@ -1029,6 +1177,224 @@ async fn multipart_chat_handler(
     }
 }
 
+async fn mcp_jsonrpc_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&headers, &state.config.api_key) {
+        return resp;
+    }
+
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("");
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    state.logs.push(format!("POST /mcp -> method={method}"));
+
+    match method {
+        "initialize" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "opencode-local-bridge",
+                    "version": "0.9.0"
+                }
+            }
+        }))
+        .into_response(),
+
+        "notifications/initialized" | "ping" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }))
+        .into_response(),
+
+        "tools/list" => {
+            let active = state.active_model.read().unwrap().clone();
+            let mut tools = vec![
+                json!({
+                    "name": "opencode_chat",
+                    "description": format!("Gửi câu hỏi hoặc yêu cầu viết code tới OpenCode Local Bridge (mặc định: {active})."),
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["prompt"],
+                        "properties": {
+                            "prompt": { "type": "string", "description": "Nội dung yêu cầu" },
+                            "model": { "type": "string", "description": "Tùy chọn: Model ID cụ thể" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "opencode_list_models",
+                    "description": "Liệt kê toàn bộ danh sách model đang khả dụng trên OpenCode.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                }),
+            ];
+
+            if is_vision_model(&active) {
+                tools.push(json!({
+                    "name": "opencode_analyze_files",
+                    "description": "Phân tích 1 hoặc nhiều file ảnh (.png, .jpg, .webp) hoặc PDF bằng model Vision.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["prompt", "files"],
+                        "properties": {
+                            "prompt": { "type": "string", "description": "Câu hỏi về các ảnh/file" },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Danh sách đường dẫn file local hoặc chuỗi data:image/...;base64,..."
+                            },
+                            "model": { "type": "string", "description": "Tùy chọn: Model Vision ID" }
+                        }
+                    }
+                }));
+            }
+
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            }))
+            .into_response()
+        }
+
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            match tool_name {
+                "opencode_list_models" => {
+                    let list = list_opencode_models(&state.config.opencode_bin)
+                        .await
+                        .unwrap_or_else(|_| vec![state.active_model.read().unwrap().clone()]);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": list.join("\n") }]
+                        }
+                    }))
+                    .into_response()
+                }
+                "opencode_chat" => {
+                    let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim();
+                    if prompt.is_empty() {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "Missing required argument: prompt" }
+                        }))
+                        .into_response();
+                    }
+                    let model = args
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| state.active_model.read().unwrap().clone());
+
+                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &[]).await {
+                        Ok(reply) => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": reply }]
+                            }
+                        }))
+                        .into_response(),
+                        Err(e) => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": e }]
+                            }
+                        }))
+                        .into_response(),
+                    }
+                }
+                "opencode_analyze_files" => {
+                    let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim();
+                    let files: Vec<String> = args
+                        .get("files")
+                        .and_then(|f| f.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let model = args
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| state.active_model.read().unwrap().clone());
+
+                    if !is_vision_model(&model) {
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("Model '{model}' không hỗ trợ Vision/Ảnh.") }]
+                            }
+                        }))
+                        .into_response();
+                    }
+
+                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &files).await {
+                        Ok(reply) => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": reply }]
+                            }
+                        }))
+                        .into_response(),
+                        Err(e) => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": e }]
+                            }
+                        }))
+                        .into_response(),
+                    }
+                }
+                _ => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unknown MCP tool: {tool_name}") }
+                }))
+                .into_response(),
+            }
+        }
+
+        _ => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }))
+        .into_response(),
+    }
+}
+
 async fn openai_chat_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1051,7 +1417,7 @@ async fn openai_chat_handler(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| state.active_model.read().unwrap().clone());
 
-    let (prompt, images) = extract_openai_prompt_and_images(&req.messages);
+    let (base_prompt, images) = extract_openai_prompt_and_images(&req.messages);
     if !images.is_empty() && !is_vision_model(&model) {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -1059,31 +1425,133 @@ async fn openai_chat_handler(
             "unsupported_modality",
         );
     }
+
+    let has_tools = req
+        .tools
+        .as_ref()
+        .map(|t| !t.is_empty())
+        .unwrap_or(false)
+        && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+
+    let final_prompt = if has_tools {
+        build_tool_calling_prompt(&base_prompt, req.tools.as_ref().unwrap(), &req.tool_choice)
+    } else {
+        base_prompt
+    };
+
     state.logs.push(format!(
-        "POST /v1/chat/completions -> model={model} images={} stream={}",
+        "POST /v1/chat/completions -> model={model} images={} tools={} stream={}",
         images.len(),
+        req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
         req.stream
     ));
     let start = Instant::now();
 
-    let reply = match invoke_opencode(&state.config, &state.semaphore, &model, &prompt, &images)
-        .await
-    {
-        Ok(text) => {
-            state.logs.push(format!(
-                "POST /v1/chat/completions OK ({} ms)",
-                start.elapsed().as_millis()
-            ));
-            text
-        }
-        Err(e) => {
-            state.logs.push(format!("POST /v1/chat/completions ERR: {e}"));
-            return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
-        }
-    };
+    let reply =
+        match invoke_opencode(&state.config, &state.semaphore, &model, &final_prompt, &images).await
+        {
+            Ok(text) => {
+                state.logs.push(format!(
+                    "POST /v1/chat/completions OK ({} ms)",
+                    start.elapsed().as_millis()
+                ));
+                text
+            }
+            Err(e) => {
+                state.logs.push(format!("POST /v1/chat/completions ERR: {e}"));
+                return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
+            }
+        };
 
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_ts();
+    let parsed_calls = if has_tools {
+        parse_tool_calls_from_reply(&reply)
+    } else {
+        None
+    };
+
+    if let Some(calls) = parsed_calls {
+        let openai_tool_calls: Vec<Value> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let args_str = if c.arguments.is_string() {
+                    c.arguments.as_str().unwrap_or("{}").to_string()
+                } else {
+                    c.arguments.to_string()
+                };
+                json!({
+                    "index": idx,
+                    "id": format!("call_{}", &Uuid::new_v4().simple().to_string()[..16]),
+                    "type": "function",
+                    "function": {
+                        "name": c.name,
+                        "arguments": args_str
+                    }
+                })
+            })
+            .collect();
+
+        if req.stream {
+            let chunk1 = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": openai_tool_calls
+                    },
+                    "finish_reason": Value::Null
+                }]
+            });
+            let chunk2 = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            let events = vec![
+                Ok::<Event, Infallible>(Event::default().data(chunk1.to_string())),
+                Ok(Event::default().data(chunk2.to_string())),
+                Ok(Event::default().data("[DONE]")),
+            ];
+            return Sse::new(tokio_stream::iter(events))
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+
+        return Json(json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": openai_tool_calls
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0
+            }
+        }))
+        .into_response();
+    }
 
     if req.stream {
         let chunk1 = json!({
@@ -1141,6 +1609,49 @@ async fn openai_chat_handler(
     .into_response()
 }
 
+fn build_tool_calling_prompt(
+    base_prompt: &str,
+    tools: &[Value],
+    tool_choice: &Option<Value>,
+) -> String {
+    let tools_json = serde_json::to_string_pretty(tools).unwrap_or_else(|_| "[]".to_string());
+    let choice_hint = match tool_choice {
+        Some(Value::String(s)) if s == "required" => {
+            "You MUST call at least one of the provided tools."
+        }
+        Some(Value::Object(obj)) => {
+            if let Some(name) = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+            {
+                return format!(
+                    "You MUST call the tool named '{name}'. Respond ONLY with:\n<tool_calls>[{{\"name\":\"{name}\",\"arguments\":{{...}}}}]</tool_calls>\n\nAvailable tools:\n{tools_json}\n\nConversation:\n{base_prompt}"
+                );
+            }
+            "Call a tool only if needed; otherwise answer directly."
+        }
+        _ => "Call a tool only if needed; otherwise answer directly.",
+    };
+
+    format!(
+        "You have access to the following external function tools (JSON Schema):\n{tools_json}\n\nINSTRUCTIONS FOR TOOL CALLING:\n- {choice_hint}\n- If you decide to call one or more tools, respond ONLY with a single XML-wrapped JSON array and NO extra prose:\n<tool_calls>[{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}]</tool_calls>\n- If you do NOT need to call any tool, answer normally without <tool_calls> tags.\n\nConversation:\n{base_prompt}"
+    )
+}
+
+fn parse_tool_calls_from_reply(reply: &str) -> Option<Vec<ParsedToolCall>> {
+    let start = reply.find("<tool_calls>")?;
+    let after = &reply[start + "<tool_calls>".len()..];
+    let end = after.find("</tool_calls>")?;
+    let json_str = after[..end].trim();
+    let calls: Vec<ParsedToolCall> = serde_json::from_str(json_str).ok()?;
+    if calls.is_empty() {
+        None
+    } else {
+        Some(calls)
+    }
+}
+
 fn extract_openai_prompt_and_images(messages: &[OpenAIMessage]) -> (String, Vec<String>) {
     let mut images = Vec::new();
 
@@ -1152,6 +1663,18 @@ fn extract_openai_prompt_and_images(messages: &[OpenAIMessage]) -> (String, Vec<
     let mut out = String::new();
     for msg in messages {
         let text = extract_content_and_images(&msg.content, &mut images);
+        if msg.role.eq_ignore_ascii_case("tool") {
+            let call_id = msg.tool_call_id.as_deref().unwrap_or("unknown");
+            let name = msg.name.as_deref().unwrap_or("tool");
+            out.push_str(&format!("[TOOL RESULT {name} (id={call_id})]:\n{text}\n\n"));
+            continue;
+        }
+        if let Some(calls) = &msg.tool_calls {
+            if !calls.is_empty() {
+                let calls_str = serde_json::to_string(calls).unwrap_or_default();
+                out.push_str(&format!("[ASSISTANT TOOL_CALLS]:\n{calls_str}\n\n"));
+            }
+        }
         if text.is_empty() {
             continue;
         }
