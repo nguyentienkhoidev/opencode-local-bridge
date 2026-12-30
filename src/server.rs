@@ -21,10 +21,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    process::Command,
-    sync::{oneshot, Semaphore},
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, oneshot, Semaphore},
     time::timeout,
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -38,6 +40,7 @@ pub struct BridgeConfig {
     pub opencode_bin: String,
     pub default_model: String,
     pub attach_url: Option<String>,
+    pub warm_daemon: bool,
     pub workdir: PathBuf,
     pub timeout_secs: u64,
     pub max_concurrent: usize,
@@ -55,11 +58,67 @@ impl Default for BridgeConfig {
             opencode_bin: "opencode".to_string(),
             default_model: "opencode/deepseek-v4.1-flash-free".to_string(),
             attach_url: None,
+            warm_daemon: true,
             workdir: PathBuf::from(home).join("opencode-local-bridge-sandbox"),
             timeout_secs: 180,
             max_concurrent: 2,
             api_key: None,
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct RequestRecord {
+    pub id: String,
+    pub time: String,
+    pub endpoint: String,
+    pub model: String,
+    pub ok: bool,
+    pub duration_ms: u128,
+    pub files_count: usize,
+    pub prompt_preview: String,
+    pub reply_preview: String,
+}
+
+#[derive(Clone)]
+pub struct RequestHistory {
+    records: Arc<Mutex<Vec<RequestRecord>>>,
+}
+
+impl RequestHistory {
+    pub fn new() -> Self {
+        Self {
+            records: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn push(&self, rec: RequestRecord) {
+        let mut guard = self.records.lock().unwrap();
+        guard.insert(0, rec);
+        if guard.len() > 100 {
+            guard.truncate(100);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<RequestRecord> {
+        self.records.lock().unwrap().clone()
+    }
+
+    pub fn clear(&self) {
+        self.records.lock().unwrap().clear();
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, u128) {
+        let guard = self.records.lock().unwrap();
+        let total = guard.len();
+        let ok = guard.iter().filter(|r| r.ok).count();
+        let err = total.saturating_sub(ok);
+        let avg_ms = if total == 0 {
+            0
+        } else {
+            guard.iter().map(|r| r.duration_ms).sum::<u128>() / (total as u128)
+        };
+        (total, ok, err, avg_ms)
     }
 }
 
@@ -181,17 +240,23 @@ struct AppState {
     active_model: Arc<RwLock<String>>,
     semaphore: Arc<Semaphore>,
     logs: LogBuffer,
+    history: RequestHistory,
 }
 
 pub struct ServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
+    daemon_child: Option<Child>,
     pub bind_addr: String,
+    pub warm_daemon_active: bool,
 }
 
 impl ServerHandle {
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(mut child) = self.daemon_child.take() {
+            let _ = child.start_kill();
         }
     }
 }
@@ -357,9 +422,10 @@ struct ErrorDetail {
 }
 
 pub async fn start_server(
-    config: BridgeConfig,
+    mut config: BridgeConfig,
     active_model: Arc<RwLock<String>>,
     logs: LogBuffer,
+    history: RequestHistory,
 ) -> Result<ServerHandle, String> {
     if let Err(e) = fs::create_dir_all(&config.workdir) {
         logs.push(format!(
@@ -368,16 +434,54 @@ pub async fn start_server(
         ));
     }
 
+    // Tự động bật warm `opencode serve` chạy ngầm để tăng tốc (giảm cold-start)
+    let mut daemon_child: Option<Child> = None;
+    let mut warm_daemon_active = false;
+    if config.warm_daemon && config.attach_url.is_none() {
+        let daemon_port = if config.port == 4096 { 4097 } else { 4096 };
+        let resolved = resolve_opencode_bin(&config.opencode_bin);
+        let mut dcmd = new_opencode_cmd(&resolved);
+        dcmd.arg("serve")
+            .arg("--hostname")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(daemon_port.to_string())
+            .current_dir(&config.workdir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        match dcmd.spawn() {
+            Ok(child) => {
+                daemon_child = Some(child);
+                warm_daemon_active = true;
+                let url = format!("http://127.0.0.1:{daemon_port}");
+                config.attach_url = Some(url.clone());
+                logs.push(format!("Warm Daemon `opencode serve` đã khởi chạy tại {url}"));
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            Err(e) => {
+                logs.push(format!("Không bật được Warm Daemon (chuyển sang chế độ thường): {e}"));
+            }
+        }
+    }
+
     let bind_addr = format!("{}:{}", config.host.trim(), config.port);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
-        .map_err(|e| format!("Không mở được port {bind_addr}: {e}"))?;
+        .map_err(|e| {
+            if let Some(mut c) = daemon_child.take() {
+                let _ = c.start_kill();
+            }
+            format!("Không mở được port {bind_addr}: {e}")
+        })?;
 
     let state = AppState {
         semaphore: Arc::new(Semaphore::new(config.max_concurrent.max(1))),
         active_model,
         config,
         logs: logs.clone(),
+        history,
     };
 
     let cors = CorsLayer::new()
@@ -422,7 +526,9 @@ pub async fn start_server(
 
     Ok(ServerHandle {
         shutdown_tx: Some(shutdown_tx),
+        daemon_child,
         bind_addr,
+        warm_daemon_active,
     })
 }
 
@@ -1017,6 +1123,17 @@ async fn simple_chat_handler(
         Ok(reply) => {
             let ms = start.elapsed().as_millis();
             state.logs.push(format!("POST /chat OK ({ms} ms)"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /chat".to_string(),
+                model: model.clone(),
+                ok: true,
+                duration_ms: ms,
+                files_count: req.images.len(),
+                prompt_preview: truncate_str(prompt, 240),
+                reply_preview: truncate_str(&reply, 2000),
+            });
             Json(SimpleChatResponse {
                 model,
                 reply,
@@ -1025,7 +1142,19 @@ async fn simple_chat_handler(
             .into_response()
         }
         Err(e) => {
+            let ms = start.elapsed().as_millis();
             state.logs.push(format!("POST /chat ERR: {e}"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /chat".to_string(),
+                model,
+                ok: false,
+                duration_ms: ms,
+                files_count: req.images.len(),
+                prompt_preview: truncate_str(prompt, 240),
+                reply_preview: e.clone(),
+            });
             error_response(StatusCode::BAD_GATEWAY, e, "opencode_error")
         }
     }
@@ -1162,6 +1291,17 @@ async fn multipart_chat_handler(
         Ok(reply) => {
             let ms = start.elapsed().as_millis();
             state.logs.push(format!("POST /chat/upload OK ({ms} ms)"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /chat/upload".to_string(),
+                model: model.clone(),
+                ok: true,
+                duration_ms: ms,
+                files_count: file_strings.len(),
+                prompt_preview: truncate_str(prompt_trimmed, 240),
+                reply_preview: truncate_str(&reply, 2000),
+            });
             Json(json!({
                 "model": model,
                 "files_count": file_strings.len(),
@@ -1171,7 +1311,19 @@ async fn multipart_chat_handler(
             .into_response()
         }
         Err(e) => {
+            let ms = start.elapsed().as_millis();
             state.logs.push(format!("POST /chat/upload ERR: {e}"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /chat/upload".to_string(),
+                model,
+                ok: false,
+                duration_ms: ms,
+                files_count: file_strings.len(),
+                prompt_preview: truncate_str(prompt_trimmed, 240),
+                reply_preview: e.clone(),
+            });
             error_response(StatusCode::BAD_GATEWAY, e, "opencode_error")
         }
     }
@@ -1447,18 +1599,44 @@ async fn openai_chat_handler(
     ));
     let start = Instant::now();
 
+    // Real-time Token-by-Token SSE Streaming khi stream=true và không dùng tool calling
+    if req.stream && !has_tools {
+        return stream_openai_realtime(state, model, final_prompt, images, start).await;
+    }
+
     let reply =
         match invoke_opencode(&state.config, &state.semaphore, &model, &final_prompt, &images).await
         {
             Ok(text) => {
-                state.logs.push(format!(
-                    "POST /v1/chat/completions OK ({} ms)",
-                    start.elapsed().as_millis()
-                ));
+                let ms = start.elapsed().as_millis();
+                state.logs.push(format!("POST /v1/chat/completions OK ({ms} ms)"));
+                state.history.push(RequestRecord {
+                    id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                    time: short_time(),
+                    endpoint: "POST /v1/chat/completions".to_string(),
+                    model: model.clone(),
+                    ok: true,
+                    duration_ms: ms,
+                    files_count: images.len(),
+                    prompt_preview: truncate_str(&final_prompt, 240),
+                    reply_preview: truncate_str(&text, 2000),
+                });
                 text
             }
             Err(e) => {
+                let ms = start.elapsed().as_millis();
                 state.logs.push(format!("POST /v1/chat/completions ERR: {e}"));
+                state.history.push(RequestRecord {
+                    id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                    time: short_time(),
+                    endpoint: "POST /v1/chat/completions".to_string(),
+                    model,
+                    ok: false,
+                    duration_ms: ms,
+                    files_count: images.len(),
+                    prompt_preview: truncate_str(&final_prompt, 240),
+                    reply_preview: e.clone(),
+                });
                 return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
             }
         };
@@ -1754,4 +1932,186 @@ fn short_time() -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Real-time SSE Streaming: đọc stdout từng dòng của `opencode run --format json` và đẩy ngay từng chunk.
+async fn stream_openai_realtime(
+    state: AppState,
+    model: String,
+    prompt: String,
+    raw_images: Vec<String>,
+    start: Instant,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let created = unix_ts();
+
+    tokio::spawn(async move {
+        let _permit = match state.semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+
+        let (mut attach_files, mut temp_files) =
+            match prepare_image_files(&state.config.workdir, &raw_images) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx
+                        .send(Ok(Event::default().data(json!({ "error": e }).to_string())))
+                        .await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    return;
+                }
+            };
+
+        let cli_prompt = if prompt.len() > 12_000 {
+            let pf = state
+                .config
+                .workdir
+                .join(format!("prompt_{}.md", Uuid::new_v4()));
+            if fs::write(&pf, &prompt).is_ok() {
+                attach_files.push(pf.clone());
+                temp_files.push(pf);
+                "Read the attached prompt markdown file and respond directly to the user's latest request."
+                    .to_string()
+            } else {
+                prompt.clone()
+            }
+        } else {
+            prompt.clone()
+        };
+
+        let resolved = resolve_opencode_bin(&state.config.opencode_bin);
+        let mut cmd = new_opencode_cmd(&resolved);
+        cmd.arg("run")
+            .arg("--model")
+            .arg(&model)
+            .arg("--format")
+            .arg("json");
+        if let Some(url) = &state.config.attach_url {
+            if !url.trim().is_empty() {
+                cmd.arg("--attach").arg(url.trim());
+            }
+        }
+        for fp in &attach_files {
+            cmd.arg("--file").arg(fp);
+        }
+        cmd.arg(&cli_prompt)
+            .current_dir(&state.config.workdir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Không chạy được OpenCode: {e}");
+                state.logs.push(format!("SSE ERR: {msg}"));
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                for t in temp_files {
+                    let _ = fs::remove_file(t);
+                }
+                return;
+            }
+        };
+
+        let mut full_reply = String::new();
+        let mut sent_role = false;
+
+        if let Some(stdout) = child.stdout.take() {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let text_piece = if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    v.get("part")
+                        .and_then(|p| p.get("text"))
+                        .and_then(|t| t.as_str())
+                        .or_else(|| v.get("text").and_then(|t| t.as_str()))
+                        .map(|s| s.to_string())
+                } else {
+                    Some(format!("{trimmed}\n"))
+                };
+
+                if let Some(piece) = text_piece {
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    full_reply.push_str(&piece);
+                    let delta = if !sent_role {
+                        sent_role = true;
+                        json!({ "role": "assistant", "content": piece })
+                    } else {
+                        json!({ "content": piece })
+                    };
+                    let chunk = json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        let _ = child.start_kill();
+                        break;
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await;
+        for t in temp_files {
+            let _ = fs::remove_file(t);
+        }
+
+        let end_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        let _ = tx.send(Ok(Event::default().data(end_chunk.to_string()))).await;
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+
+        let ms = start.elapsed().as_millis();
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+        state.logs.push(format!(
+            "POST /v1/chat/completions (SSE) {} ({ms} ms)",
+            if ok { "OK" } else { "ERR" }
+        ));
+        state.history.push(RequestRecord {
+            id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+            time: short_time(),
+            endpoint: "POST /v1/chat/completions (SSE)".to_string(),
+            model,
+            ok,
+            duration_ms: ms,
+            files_count: raw_images.len(),
+            prompt_preview: truncate_str(&prompt, 240),
+            reply_preview: truncate_str(&full_reply, 2000),
+        });
+    });
+
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }

@@ -11,18 +11,18 @@
 
 ---
 
-## Tính năng nổi bật
+## Tính năng nổi bật (v1.0.0 Pro)
 
-- **Siêu nhẹ & Tự động cài Engine (Auto-Engine):** Không cần cài đặt phức tạp hay gõ lệnh Terminal. Mở app lần đầu, ứng dụng tự nhận diện hệ điều hành (`macOS Apple Silicon`, `macOS Intel`, `Windows x64`) và tự tải bản **OpenCode Engine** mới nhất về máy kèm thanh tiến độ.
-- **Đa nền tảng (Cross-Platform Native Rust):** Chạy mượt trên **mọi máy Mac (M1/M2/M3/M4 & Intel)** và **Windows 64-bit** (`eframe/egui` + `axum` + `tokio`).
-- **Chọn Model nóng (Hot-Switch):** Tự động nạp danh sách model từ OpenCode (ưu tiên DeepSeek & Free models), lọc theo nhóm **`VISION`**, đổi model có hiệu lực ngay không cần tắt server.
-- **Sinh lệnh `cURL` 1-Click:** Tự động cập nhật lệnh `cURL` theo model, port và API Key đang cấu hình:
-  - `POST /chat/upload` — **`multipart/form-data`** upload **nhiều ảnh / file PDF cùng lúc** (tối đa 50 MB)
-  - `POST /v1/chat/completions` — Chuẩn **OpenAI API** (hỗ trợ cả text, Vision base64 và `stream: true`)
-  - `POST /chat` — Gọi JSON đơn giản
-  - `GET /health` & `GET /v1/models`
-- **Playground tích hợp:** Kéo thả trực tiếp nhiều file ảnh (`.png`, `.jpg`, `.webp`) hoặc PDF vào cửa sổ app để test ngay.
-- **An toàn mặc định:** Chỉ mở trên `127.0.0.1`, cô lập thư mục sandbox riêng, hỗ trợ Bearer API Key và giới hạn concurrency/timeout.
+- **Siêu nhẹ & Tự động cài Engine (Auto-Engine):** Không cần cài Ollama, LM Studio hay OpenCode trước. Mở app lần đầu, ứng dụng tự tải bản **OpenCode Engine** đúng kiến trúc máy (`macOS Apple Silicon`, `macOS Intel`, `Windows x64`) kèm thanh tiến độ.
+- **Real-time Token SSE Streaming:** Đẩy từng token trực tiếp theo thời gian thực khi `stream: true` — mượt tức thì trên Cline, Roo Code, Web app.
+- **Warm Daemon (`opencode serve` chạy ngầm):** Tự động khởi chạy daemon nội bộ để giảm độ trễ cold-start, tự tắt sạch khi đóng app.
+- **Tự lưu cấu hình (`config.json`) + Auto-Start Server:** Nhớ Port, Model, API Key, Timeout và tự bật server ngay khi mở app.
+- **OpenAI Tool Calling + MCP 2 chiều:**
+  - Hỗ trợ `tools` / `tool_choice` / `tool_calls` chuẩn OpenAI trên `/v1/chat/completions`.
+  - Tích hợp sẵn **MCP Server (`POST /mcp`)** chuẩn JSON-RPC 2.0 + quản lý MCP Server ngoài cho OpenCode (`opencode.json`).
+- **Request Inspector & Dashboard:** Xem thống kê tổng request, tỉ lệ thành công/lỗi, độ trễ trung bình (`ms`) và chi tiết 100 request gần nhất.
+- **Vision & Multi-File Form-Data (`POST /chat/upload`):** Upload nhiều ảnh/PDF cùng lúc (tối đa 50 MB), chọn nhiều ảnh trực tiếp từ Finder/Explorer, tự ẩn tính năng ảnh với model Text-only.
+- **Swagger UI (`/docs`) & Cline / LM Studio Compatible:** Tích hợp sẵn OpenAPI 3.0.3 Swagger UI và tương thích cả chuẩn OpenAI (`/v1/...`) lẫn LM Studio (`/api/v0/...`).
 
 ---
 
@@ -30,8 +30,9 @@
 
 | Hệ điều hành | File tải về | Dung lượng | Ghi chú |
 |---|---|---|---|
-| **macOS (Apple Silicon & Intel)** | [OpenCode-Local-Bridge-macOS-Universal.zip](https://github.com/nguyentienkhoidev/opencode-local-bridge/raw/main/dist/OpenCode-Local-Bridge-macOS-Universal.zip) | ~11 MB | Universal2 (`arm64` + `x86_64`) |
-| **Windows 64-bit** | [OpenCode-Local-Bridge-Windows.zip](https://github.com/nguyentienkhoidev/opencode-local-bridge/raw/main/dist/OpenCode-Local-Bridge-Windows.zip) | ~7.5 MB | Chạy trực tiếp `.exe`, không cần cài thêm |
+| **macOS (.dmg kéo thả)** | [OpenCode-Local-Bridge-macOS-Universal.dmg](https://github.com/nguyentienkhoidev/opencode-local-bridge/raw/main/dist/OpenCode-Local-Bridge-macOS-Universal.dmg) | ~11 MB | Universal2 (`arm64` + `x86_64`), kéo thả vào `Applications` |
+| **macOS (.zip)** | [OpenCode-Local-Bridge-macOS-Universal.zip](https://github.com/nguyentienkhoidev/opencode-local-bridge/raw/main/dist/OpenCode-Local-Bridge-macOS-Universal.zip) | ~11 MB | Giải nén mở trực tiếp `.app` |
+| **Windows 64-bit** | [OpenCode-Local-Bridge-Windows.zip](https://github.com/nguyentienkhoidev/opencode-local-bridge/raw/main/dist/OpenCode-Local-Bridge-Windows.zip) | ~7.7 MB | Có sẵn icon `.exe`, chạy trực tiếp không cần cài thêm |
 
 ### Hướng dẫn mở trên macOS
 1. Tải và giải nén `OpenCode-Local-Bridge-macOS-Universal.zip`.

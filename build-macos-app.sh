@@ -12,8 +12,10 @@ APP_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+DMG_PATH="dist/OpenCode-Local-Bridge-macOS-Universal.dmg"
+ZIP_PATH="dist/OpenCode-Local-Bridge-macOS-Universal.zip"
 
-rm -rf "${APP_DIR}" "dist/OpenCode-Local-Bridge-macOS-Universal.zip"
+rm -rf "${APP_DIR}" "${DMG_PATH}" "${ZIP_PATH}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 if [[ -f "assets/AppIcon.icns" ]]; then
@@ -39,9 +41,9 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>local.opencode.bridge</string>
     <key>CFBundleVersion</key>
-    <string>0.7.0</string>
+    <string>1.0.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.0</string>
+    <string>1.0.0</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -59,9 +61,16 @@ EOF
 echo ">>> Ký .app bundle..."
 codesign --force --deep --sign - "${APP_DIR}"
 
+echo ">>> Đóng gói .zip..."
 (cd dist && zip -r -q "OpenCode-Local-Bridge-macOS-Universal.zip" "${APP_NAME}.app")
 
-echo ">>> Done! Siêu nhẹ — macOS Universal:"
+echo ">>> Tạo bộ cài .dmg kéo thả vào Applications..."
+DMG_STAGE=$(mktemp -d)
+trap 'rm -rf "$DMG_STAGE"' EXIT
+cp -R "${APP_DIR}" "${DMG_STAGE}/"
+ln -s /Applications "${DMG_STAGE}/Applications"
+hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+
+echo ">>> Done! macOS Universal v1.0.0 Pro:"
 lipo -info "${MACOS_DIR}/opencode-local-bridge"
-du -sh "${APP_DIR}"
-ls -lh "dist/OpenCode-Local-Bridge-macOS-Universal.zip"
+ls -lh "${ZIP_PATH}" "${DMG_PATH}"

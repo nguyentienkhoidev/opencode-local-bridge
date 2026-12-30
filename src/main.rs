@@ -1,14 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod engine;
 mod server;
 
+use config::{load_persisted_config, save_persisted_config, PersistedConfig};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use engine::{download_and_install_opencode, find_existing_opencode, DownloadStatus};
 use server::{
     invoke_opencode, is_vision_model, list_opencode_models, load_opencode_mcp_config,
     resolve_opencode_bin, save_opencode_mcp_config, start_server, BridgeConfig, LogBuffer,
-    McpServerEntry, ServerHandle,
+    McpServerEntry, RequestHistory, ServerHandle,
 };
 use std::{
     fs,
@@ -40,6 +42,7 @@ enum ActiveTab {
     Gateway,
     Vibecode,
     McpTools,
+    Inspector,
     Playground,
     Settings,
     Logs,
@@ -72,10 +75,14 @@ struct OpenCodeDesktopApp {
     workdir: String,
     timeout_text: String,
     api_key: String,
+    auto_start_server: bool,
+    warm_daemon: bool,
 
-    // Server
+    // Server & Inspector
     server: Option<ServerHandle>,
     logs: LogBuffer,
+    history: RequestHistory,
+    selected_req_id: Option<String>,
 
     // Models
     model_search: String,
@@ -124,26 +131,30 @@ impl OpenCodeDesktopApp {
         }
         logs.push("Sẵn sàng. Chọn model và bấm Start Server để mở port local.");
 
-        let cfg = BridgeConfig::default();
-        let active_model_shared = Arc::new(RwLock::new(cfg.default_model.clone()));
-        let mcp_servers = load_opencode_mcp_config(&cfg.workdir);
+        let saved = load_persisted_config();
+        let active_model_shared = Arc::new(RwLock::new(saved.default_model.clone()));
+        let mcp_servers = load_opencode_mcp_config(&PathBuf::from(&saved.workdir));
 
-        let app = Self {
+        let mut app = Self {
             rt,
             logo_texture,
             active_tab: ActiveTab::Gateway,
             curl_kind: CurlKind::FormDataMulti,
-            host: cfg.host,
-            port_text: cfg.port.to_string(),
-            opencode_bin: cfg.opencode_bin,
-            default_model: cfg.default_model,
+            host: saved.host,
+            port_text: saved.port.to_string(),
+            opencode_bin: saved.opencode_bin,
+            default_model: saved.default_model,
             active_model_shared,
-            attach_url: String::new(),
-            workdir: cfg.workdir.to_string_lossy().to_string(),
-            timeout_text: cfg.timeout_secs.to_string(),
-            api_key: String::new(),
+            attach_url: saved.attach_url,
+            workdir: saved.workdir,
+            timeout_text: saved.timeout_secs.to_string(),
+            api_key: saved.api_key,
+            auto_start_server: saved.auto_start_server,
+            warm_daemon: saved.warm_daemon,
             server: None,
             logs,
+            history: RequestHistory::new(),
+            selected_req_id: None,
             model_search: String::new(),
             only_vision: false,
             available_models: Arc::new(Mutex::new(vec![
@@ -169,10 +180,30 @@ impl OpenCodeDesktopApp {
 
         if has_engine.is_some() {
             app.refresh_models(cc.egui_ctx.clone());
+            if app.auto_start_server {
+                app.toggle_server();
+            }
         } else {
             app.trigger_engine_download(cc.egui_ctx.clone());
         }
         app
+    }
+
+    fn persist_current_config(&self) {
+        let port = self.port_text.trim().parse().unwrap_or(8787);
+        let timeout_secs = self.timeout_text.trim().parse().unwrap_or(180);
+        save_persisted_config(&PersistedConfig {
+            host: self.host.trim().to_string(),
+            port,
+            opencode_bin: self.opencode_bin.trim().to_string(),
+            default_model: self.default_model.trim().to_string(),
+            attach_url: self.attach_url.trim().to_string(),
+            workdir: self.workdir.trim().to_string(),
+            timeout_secs,
+            api_key: self.api_key.trim().to_string(),
+            auto_start_server: self.auto_start_server,
+            warm_daemon: self.warm_daemon,
+        });
     }
 
     fn trigger_engine_download(&self, ctx: egui::Context) {
@@ -233,12 +264,12 @@ impl OpenCodeDesktopApp {
         self.default_model = model.clone();
         *self.active_model_shared.write().unwrap() = model.clone();
         if !is_vision_model(&model) {
-            // Tự động chuyển khỏi tab cURL ảnh & xoá file đính kèm nếu model không hỗ trợ ảnh
             if matches!(self.curl_kind, CurlKind::FormDataMulti | CurlKind::VisionOpenAI) {
                 self.curl_kind = CurlKind::OpenAI;
             }
             self.test_files.clear();
         }
+        self.persist_current_config();
         self.logs.push(format!("Đã chọn model: {model}"));
     }
 
@@ -257,6 +288,7 @@ impl OpenCodeDesktopApp {
             default_model: self.default_model.trim().to_string(),
             attach_url: (!self.attach_url.trim().is_empty())
                 .then(|| self.attach_url.trim().to_string()),
+            warm_daemon: self.warm_daemon,
             workdir: PathBuf::from(self.workdir.trim()),
             timeout_secs,
             max_concurrent: 2,
@@ -272,12 +304,17 @@ impl OpenCodeDesktopApp {
         }
 
         *self.active_model_shared.write().unwrap() = self.default_model.trim().to_string();
+        self.persist_current_config();
 
         match self.build_config() {
             Ok(cfg) => {
                 let logs = self.logs.clone();
                 let active_model = self.active_model_shared.clone();
-                match self.rt.block_on(start_server(cfg, active_model, logs)) {
+                let history = self.history.clone();
+                match self
+                    .rt
+                    .block_on(start_server(cfg, active_model, logs, history))
+                {
                     Ok(handle) => {
                         let msg = format!("Đã mở port http://{}", handle.bind_addr);
                         self.server = Some(handle);
@@ -1067,6 +1104,136 @@ impl OpenCodeDesktopApp {
         });
     }
 
+    fn render_inspector_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (total, ok, err, avg_ms) = self.history.stats();
+        let records = self.history.snapshot();
+
+        // KPI Row
+        ui.columns(4, |cols| {
+            kpi_card(&mut cols[0], "TỔNG REQUEST", &total.to_string(), ACCENT_BLUE);
+            kpi_card(&mut cols[1], "THÀNH CÔNG", &ok.to_string(), ACCENT_GREEN);
+            kpi_card(&mut cols[2], "LỖI", &err.to_string(), ACCENT_RED);
+            kpi_card(
+                &mut cols[3],
+                "ĐỘ TRỄ TB",
+                &format!("{avg_ms} ms"),
+                ACCENT_CYAN,
+            );
+        });
+
+        ui.add_space(12.0);
+
+        enterprise_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Lịch sử Request ({}/100 gần nhất)", records.len()))
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Xoá lịch sử").clicked() {
+                        self.history.clear();
+                        self.selected_req_id = None;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            if records.is_empty() {
+                ui.label(
+                    RichText::new("Chưa có request nào được gọi tới server. Thử gửi từ cURL, Postman, Swagger hoặc Cline!")
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                egui::Frame::new()
+                    .fill(BG_CODE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("inspector_list")
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                for rec in &records {
+                                    let selected = self.selected_req_id.as_deref() == Some(&rec.id);
+                                    let status_tag = if rec.ok { "OK " } else { "ERR" };
+                                    let color = if rec.ok { ACCENT_GREEN } else { ACCENT_RED };
+                                    let line = format!(
+                                        "[{}] {}  {}  |  {}  ({} ms)",
+                                        rec.time, status_tag, rec.endpoint, rec.model, rec.duration_ms
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(line).monospace().size(12.0).color(color),
+                                            )
+                                            .selected(selected)
+                                            .min_size(Vec2::new(ui.available_width(), 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_req_id = Some(rec.id.clone());
+                                    }
+                                }
+                            });
+                    });
+
+                // Detail panel for selected request
+                let selected_rec = self
+                    .selected_req_id
+                    .as_deref()
+                    .and_then(|id| records.iter().find(|r| r.id == id))
+                    .or_else(|| records.first());
+
+                if let Some(rec) = selected_rec {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Chi tiết #{} — {} ({} ms)",
+                                rec.id, rec.endpoint, rec.duration_ms
+                            ))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Copy Reply").clicked() {
+                                ctx.copy_text(rec.reply_preview.clone());
+                                self.set_toast("✓ Đã copy nội dung phản hồi");
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Prompt: {}", rec.prompt_preview))
+                            .size(11.8)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(BG_CODE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("inspector_detail_scroll")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut rec.reply_preview.as_str())
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false),
+                                    );
+                                });
+                        });
+                }
+            }
+        });
+    }
+
     fn render_playground_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let supports_vision = is_vision_model(&self.default_model);
 
@@ -1398,7 +1565,41 @@ impl OpenCodeDesktopApp {
                             .desired_width(360.0),
                     );
                     ui.end_row();
+
+                    ui.label(RichText::new("Tự động khởi động").color(TEXT_MUTED));
+                    ui.checkbox(
+                        &mut self.auto_start_server,
+                        "Tự động bật Server ngay khi mở app",
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Chế độ Tăng Tốc").color(TEXT_MUTED));
+                    ui.add_enabled(
+                        !is_running,
+                        egui::Checkbox::new(
+                            &mut self.warm_daemon,
+                            "Warm Daemon (tự chạy ngầm `opencode serve` giảm độ trễ)",
+                        ),
+                    );
+                    ui.end_row();
                 });
+
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Lưu cấu hình (config.json)")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(CornerRadius::same(6)),
+                )
+                .clicked()
+            {
+                self.persist_current_config();
+                self.set_toast("✓ Đã lưu cấu hình vào ~/.opencode-local-bridge/config.json");
+            }
         });
     }
 
@@ -1533,6 +1734,9 @@ impl eframe::App for OpenCodeDesktopApp {
                             &format!("● RUNNING  http://{}", handle.bind_addr),
                             ACCENT_GREEN,
                         );
+                        if handle.warm_daemon_active {
+                            badge(ui, "⚡ WARM", ACCENT_CYAN);
+                        }
                     } else {
                         badge(ui, "● STOPPED", ACCENT_RED);
                     }
@@ -1598,7 +1802,7 @@ impl eframe::App for OpenCodeDesktopApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("OpenCode Local Bridge v0.9 · Tool Calling · MCP · Cline · Swagger · macOS & Windows")
+                        RichText::new("OpenCode Local Bridge v1.0 Pro · Real-time SSE · Warm Daemon · Tool Calling · MCP")
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -1641,6 +1845,7 @@ impl eframe::App for OpenCodeDesktopApp {
                     (ActiveTab::Gateway, "⚡  Gateway & cURL"),
                     (ActiveTab::Vibecode, "🔌  Cline & Swagger"),
                     (ActiveTab::McpTools, "🧩  MCP & Tools"),
+                    (ActiveTab::Inspector, "📊  Inspector"),
                     (ActiveTab::Playground, playground_title),
                     (ActiveTab::Settings, "⚙  Settings"),
                     (ActiveTab::Logs, "📜  Live Logs"),
@@ -1767,6 +1972,7 @@ impl eframe::App for OpenCodeDesktopApp {
                     ActiveTab::Gateway => self.render_gateway_tab(ui, ctx),
                     ActiveTab::Vibecode => self.render_vibecode_tab(ui, ctx),
                     ActiveTab::McpTools => self.render_mcp_tools_tab(ui, ctx),
+                    ActiveTab::Inspector => self.render_inspector_tab(ui, ctx),
                     ActiveTab::Playground => self.render_playground_tab(ui, ctx),
                     ActiveTab::Settings => self.render_settings_tab(ui, ctx),
                     ActiveTab::Logs => self.render_logs_tab(ui, ctx),
@@ -1794,6 +2000,20 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
         height: img.height(),
         rgba: img.into_raw(),
     }))
+}
+
+fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(label).size(10.5).strong().color(TEXT_MUTED));
+            ui.add_space(4.0);
+            ui.label(RichText::new(value).size(20.0).strong().color(color));
+        });
 }
 
 fn enterprise_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
