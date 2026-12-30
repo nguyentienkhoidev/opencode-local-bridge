@@ -304,6 +304,7 @@ impl OpenCodeDesktopApp {
             default_model: self.default_model.trim().to_string(),
             attach_url: (!self.attach_url.trim().is_empty())
                 .then(|| self.attach_url.trim().to_string()),
+            daemon_password: None,
             warm_daemon: self.warm_daemon,
             workdir: PathBuf::from(self.workdir.trim()),
             timeout_secs,

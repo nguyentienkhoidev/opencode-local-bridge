@@ -40,6 +40,7 @@ pub struct BridgeConfig {
     pub opencode_bin: String,
     pub default_model: String,
     pub attach_url: Option<String>,
+    pub daemon_password: Option<String>,
     pub warm_daemon: bool,
     pub workdir: PathBuf,
     pub timeout_secs: u64,
@@ -58,6 +59,7 @@ impl Default for BridgeConfig {
             opencode_bin: "opencode".to_string(),
             default_model: "opencode/deepseek-v4.1-flash-free".to_string(),
             attach_url: None,
+            daemon_password: None,
             warm_daemon: true,
             workdir: PathBuf::from(home).join("opencode-local-bridge-sandbox"),
             timeout_secs: 180,
@@ -442,9 +444,12 @@ pub async fn start_server(
     let mut warm_daemon_active = false;
     if config.warm_daemon && config.attach_url.is_none() {
         let daemon_port = if config.port == 4096 { 4097 } else { 4096 };
+        let daemon_pw = Uuid::new_v4().simple().to_string();
         let resolved = resolve_opencode_bin(&config.opencode_bin);
         let mut dcmd = new_opencode_cmd(&resolved);
-        dcmd.arg("serve")
+        dcmd.env("OPENCODE_PASSWORD", &daemon_pw)
+            .env("OPENCODE_SERVER_PASSWORD", &daemon_pw)
+            .arg("serve")
             .arg("--hostname")
             .arg("127.0.0.1")
             .arg("--port")
@@ -460,10 +465,11 @@ pub async fn start_server(
                 warm_daemon_active = true;
                 let url = format!("http://127.0.0.1:{daemon_port}");
                 config.attach_url = Some(url.clone());
+                config.daemon_password = Some(daemon_pw);
                 logs.push(format!(
                     "Warm Daemon `opencode serve` đã khởi chạy tại {url}"
                 ));
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                tokio::time::sleep(Duration::from_millis(450)).await;
             }
             Err(e) => {
                 logs.push(format!(
@@ -607,6 +613,11 @@ pub async fn invoke_opencode(
         .arg(model)
         .arg("--format")
         .arg("json");
+
+    if let Some(pw) = &config.daemon_password {
+        cmd.env("OPENCODE_PASSWORD", pw)
+            .env("OPENCODE_SERVER_PASSWORD", pw);
+    }
 
     if let Some(url) = &config.attach_url {
         if !url.trim().is_empty() {
@@ -2022,6 +2033,10 @@ async fn stream_openai_realtime(
             .arg(&model)
             .arg("--format")
             .arg("json");
+        if let Some(pw) = &state.config.daemon_password {
+            cmd.env("OPENCODE_PASSWORD", pw)
+                .env("OPENCODE_SERVER_PASSWORD", pw);
+        }
         if let Some(url) = &state.config.attach_url {
             if !url.trim().is_empty() {
                 cmd.arg("--server").arg(url.trim());
