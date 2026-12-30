@@ -16,6 +16,7 @@ pub struct PersistedConfig {
     pub api_key: String,
     pub auto_start_server: bool,
     pub warm_daemon: bool,
+    pub dark_mode: bool,
 }
 
 impl Default for PersistedConfig {
@@ -32,6 +33,7 @@ impl Default for PersistedConfig {
             api_key: String::new(),
             auto_start_server: true,
             warm_daemon: true,
+            dark_mode: false,
         }
     }
 }

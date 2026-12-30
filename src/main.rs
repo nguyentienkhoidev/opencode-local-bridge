@@ -112,6 +112,7 @@ pub struct OpenCodeDesktopApp {
     pub api_key: String,
     pub auto_start_server: bool,
     pub warm_daemon: bool,
+    pub dark_mode: bool,
 
     // Server & Inspector
     pub server: Option<ServerHandle>,
@@ -156,7 +157,8 @@ pub struct OpenCodeDesktopApp {
 impl OpenCodeDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_enterprise_fonts(&cc.egui_ctx);
-        apply_enterprise_light_theme(&cc.egui_ctx);
+        let saved = load_persisted_config();
+        apply_enterprise_theme(&cc.egui_ctx, saved.dark_mode);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -172,7 +174,6 @@ impl OpenCodeDesktopApp {
             logs.push("OpenCode Engine not found — starting automatic first-run download...");
         }
 
-        let saved = load_persisted_config();
         let active_model_shared = Arc::new(RwLock::new(saved.default_model.clone()));
         let mcp_servers = load_opencode_mcp_config(&PathBuf::from(&saved.workdir));
 
@@ -192,6 +193,7 @@ impl OpenCodeDesktopApp {
             api_key: saved.api_key,
             auto_start_server: saved.auto_start_server,
             warm_daemon: saved.warm_daemon,
+            dark_mode: saved.dark_mode,
             server: None,
             logs,
             history: RequestHistory::new(),
@@ -239,6 +241,20 @@ impl OpenCodeDesktopApp {
         self.toast = Some((msg.into(), tone, Instant::now()));
     }
 
+    pub fn set_dark_mode(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark_mode = dark;
+        apply_enterprise_theme(ctx, dark);
+        self.persist_current_config();
+        self.set_toast(
+            if dark {
+                "Switched to Dark Mode"
+            } else {
+                "Switched to Light Mode"
+            },
+            Tone::Neutral,
+        );
+    }
+
     pub fn persist_current_config(&self) {
         let port = self.port_text.trim().parse().unwrap_or(8787);
         let timeout_secs = self.timeout_text.trim().parse().unwrap_or(180);
@@ -253,6 +269,7 @@ impl OpenCodeDesktopApp {
             api_key: self.api_key.trim().to_string(),
             auto_start_server: self.auto_start_server,
             warm_daemon: self.warm_daemon,
+            dark_mode: self.dark_mode,
         });
     }
 
@@ -570,13 +587,14 @@ impl OpenCodeDesktopApp {
 
     // Component: AppSidebar (Deep Navy Navigation)
     fn render_app_sidebar(&mut self, ctx: &egui::Context) {
+        let p = Palette::from_dark(self.dark_mode);
         egui::SidePanel::left("app_sidebar")
             .resizable(false)
             .exact_width(232.0)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDEBAR_BG)
-                    .stroke(Stroke::NONE)
+                    .fill(p.sidebar_bg)
+                    .stroke(Stroke::new(1.0_f32, p.sidebar_border))
                     .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ctx, |ui| {
@@ -595,12 +613,12 @@ impl OpenCodeDesktopApp {
                             RichText::new("OpenCode Bridge")
                                 .size(14.5)
                                 .strong()
-                                .color(SIDEBAR_TEXT),
+                                .color(p.sidebar_text),
                         );
                         ui.label(
                             RichText::new("Local AI Gateway")
                                 .size(11.0)
-                                .color(SIDEBAR_MUTED),
+                                .color(p.sidebar_muted),
                         );
                     });
                 });
@@ -632,25 +650,25 @@ impl OpenCodeDesktopApp {
                         RichText::new(*section_label)
                             .size(10.0)
                             .strong()
-                            .color(SIDEBAR_MUTED),
+                            .color(p.sidebar_muted),
                     );
                     ui.add_space(4.0);
                     for (tab, label) in *items {
                         let selected = self.active_tab == *tab;
                         let fill = if selected {
-                            SIDEBAR_SURFACE
+                            p.sidebar_surface
                         } else {
                             Color32::TRANSPARENT
                         };
                         let stroke = if selected {
-                            Stroke::new(1.0_f32, SIDEBAR_BORDER)
+                            Stroke::new(1.0_f32, p.sidebar_border)
                         } else {
                             Stroke::NONE
                         };
                         let text_color = if selected {
-                            SIDEBAR_TEXT
+                            p.sidebar_text
                         } else {
-                            SIDEBAR_MUTED
+                            p.sidebar_muted
                         };
                         let btn =
                             egui::Button::new(RichText::new(*label).size(13.0).color(text_color))
@@ -670,14 +688,14 @@ impl OpenCodeDesktopApp {
                 // Bottom Active Model & Author footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new("v1.1.0 · Made by Khoi Nguyen")
+                        RichText::new("v1.1.1 · Made by Khoi Nguyen")
                             .size(10.8)
-                            .color(SIDEBAR_MUTED),
+                            .color(p.sidebar_muted),
                     );
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(SIDEBAR_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, SIDEBAR_BORDER))
+                        .fill(p.sidebar_surface)
+                        .stroke(Stroke::new(1.0_f32, p.sidebar_border))
                         .corner_radius(CornerRadius::same(RADIUS_MD))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
@@ -686,14 +704,14 @@ impl OpenCodeDesktopApp {
                                 RichText::new("ACTIVE MODEL")
                                     .size(9.5)
                                     .strong()
-                                    .color(SIDEBAR_MUTED),
+                                    .color(p.sidebar_muted),
                             );
                             ui.add_space(3.0);
                             ui.label(
                                 RichText::new(&self.default_model)
                                     .monospace()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(125, 211, 252)),
+                                    .color(p.code_accent),
                             );
                             ui.add_space(4.0);
                             ui.label(
@@ -703,30 +721,36 @@ impl OpenCodeDesktopApp {
                                     self.port_text.trim()
                                 ))
                                 .size(11.0)
-                                .color(SIDEBAR_MUTED),
+                                .color(p.sidebar_muted),
                             );
                         });
                 });
             });
     }
 
-    // Component: AppHeader (Clean White Top Bar)
+    // Component: AppHeader (Adaptive Light / Dark Top Bar)
     fn render_app_header(&mut self, ctx: &egui::Context) {
+        let p = Palette::from_dark(self.dark_mode);
         let is_running = self.server.is_some();
         let (title, subtitle) = self.active_tab.title();
 
         egui::TopBottomPanel::top("app_header")
             .frame(
                 egui::Frame::new()
-                    .fill(SURFACE_BG)
-                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_default))
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(title).size(16.5).strong().color(INK_PRIMARY));
-                        ui.label(RichText::new(subtitle).size(11.8).color(INK_MUTED));
+                        ui.label(
+                            RichText::new(title)
+                                .size(16.5)
+                                .strong()
+                                .color(p.ink_primary),
+                        );
+                        ui.label(RichText::new(subtitle).size(11.8).color(p.ink_muted));
                     });
 
                     ui.add_space(16.0);
@@ -742,11 +766,10 @@ impl OpenCodeDesktopApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if is_running {
-                            if primary_button(ui, "Stop Server", DANGER_RED, 108.0).clicked() {
+                            if primary_button(ui, "Stop Server", p.danger, 108.0).clicked() {
                                 self.confirm_stop_open = true;
                             }
-                        } else if primary_button(ui, "Start Server", PRIMARY_BLUE, 108.0).clicked()
-                        {
+                        } else if primary_button(ui, "Start Server", p.primary, 108.0).clicked() {
                             self.toggle_server();
                         }
 
@@ -757,6 +780,15 @@ impl OpenCodeDesktopApp {
                             let url = format!("{}/docs", self.current_base_url());
                             let _ = webbrowser::open(&url);
                             self.set_toast("Opened Swagger UI in browser", Tone::Primary);
+                        }
+
+                        let theme_label = if self.dark_mode {
+                            "Light Mode"
+                        } else {
+                            "Dark Mode"
+                        };
+                        if secondary_button(ui, theme_label, 92.0).clicked() {
+                            self.set_dark_mode(ctx, !self.dark_mode);
                         }
                     });
                 });
@@ -830,11 +862,12 @@ impl eframe::App for OpenCodeDesktopApp {
             }
         }
 
-        // Main Light Workspace Canvas
+        // Main Adaptive Workspace Canvas
+        let p = Palette::from_dark(self.dark_mode);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(CANVAS_BG)
+                    .fill(p.canvas_bg)
                     .inner_margin(Margin::same(20)),
             )
             .show(ctx, |ui| {
@@ -842,12 +875,12 @@ impl eframe::App for OpenCodeDesktopApp {
                 let dl = self.download_status.lock().unwrap().clone();
                 if dl.active {
                     egui::Frame::new()
-                        .fill(PRIMARY_BLUE_SOFT)
-                        .stroke(Stroke::new(1.0_f32, PRIMARY_BLUE))
+                        .fill(p.primary_soft)
+                        .stroke(Stroke::new(1.0_f32, p.primary))
                         .corner_radius(CornerRadius::same(RADIUS_MD))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&dl.message).strong().color(PRIMARY_BLUE));
+                            ui.label(RichText::new(&dl.message).strong().color(p.primary));
                             ui.add_space(6.0);
                             ui.add(
                                 egui::ProgressBar::new(dl.progress)
@@ -858,15 +891,15 @@ impl eframe::App for OpenCodeDesktopApp {
                     ui.add_space(SPACE_MD);
                 } else if let Some(err) = &dl.error {
                     egui::Frame::new()
-                        .fill(DANGER_SOFT)
-                        .stroke(Stroke::new(1.0_f32, DANGER_RED))
+                        .fill(p.danger_soft)
+                        .stroke(Stroke::new(1.0_f32, p.danger))
                         .corner_radius(CornerRadius::same(RADIUS_MD))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("Engine download failed: {err}"))
-                                        .color(DANGER_RED),
+                                        .color(p.danger),
                                 );
                                 if secondary_button(ui, "Retry", 70.0).clicked() {
                                     self.trigger_engine_download(ctx.clone());

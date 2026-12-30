@@ -12,12 +12,12 @@ use std::path::PathBuf;
 // 1. Dashboard / Gateway Screen
 // ============================================================================
 pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let p = Palette::of(ui);
     let is_running = app.server.is_some();
     let engine_ready = find_existing_opencode().is_some();
     let supports_vision = is_vision_model(&app.default_model);
     let (total_req, ok_req, _, avg_ms) = app.history.stats();
 
-    // Top 4 KPI StatusCards
     ui.columns(4, |cols| {
         status_card(
             &mut cols[0],
@@ -80,15 +80,14 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
 
     ui.add_space(SPACE_MD);
 
-    // Model Selector Card
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Active AI Model").size(15.0).strong().color(INK_PRIMARY));
+                ui.label(RichText::new("Active AI Model").size(15.0).strong().color(p.ink_primary));
                 ui.label(
                     RichText::new("Hot-switch models without restarting the server. cURL and Swagger update automatically.")
                         .size(12.0)
-                        .color(INK_MUTED),
+                        .color(p.ink_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -99,10 +98,10 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
                         egui::Button::new(
                             RichText::new(if loading { "Refreshing..." } else { "Refresh Models" })
                                 .size(12.5)
-                                .color(INK_PRIMARY),
+                                .color(p.ink_primary),
                         )
-                        .fill(SURFACE_BG)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .fill(p.surface_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
                         .corner_radius(CornerRadius::same(RADIUS_SM))
                         .min_size(Vec2::new(118.0, 30.0)),
                     )
@@ -116,7 +115,7 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
         ui.add_space(SPACE_MD);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Model ID").size(12.5).color(INK_SECONDARY));
+            ui.label(RichText::new("Model ID").size(12.5).color(p.ink_secondary));
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.default_model)
                     .desired_width(340.0)
@@ -153,14 +152,13 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
 
     ui.add_space(SPACE_MD);
 
-    // Live cURL Generator Card
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("API Quickstart & cURL")
                     .size(15.0)
                     .strong()
-                    .color(INK_PRIMARY),
+                    .color(p.ink_primary),
             );
             if !is_running {
                 ui.add_space(SPACE_SM);
@@ -168,7 +166,7 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let curl = app.build_curl_snippet();
-                if primary_button(ui, "Copy cURL", PRIMARY_BLUE, 102.0).clicked() {
+                if primary_button(ui, "Copy cURL", p.primary, 102.0).clicked() {
                     ctx.copy_text(curl);
                     app.set_toast("Copied cURL command to clipboard", Tone::Success);
                 }
@@ -218,19 +216,19 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
             for (kind, label) in curl_tabs {
                 let selected = app.curl_kind == kind;
                 let btn = egui::Button::new(RichText::new(label).size(12.0).color(if selected {
-                    PRIMARY_BLUE
+                    p.primary
                 } else {
-                    INK_SECONDARY
+                    p.ink_secondary
                 }))
                 .fill(if selected {
-                    PRIMARY_BLUE_SOFT
+                    p.primary_soft
                 } else {
-                    SURFACE_MUTED
+                    p.surface_muted
                 })
                 .stroke(if selected {
-                    Stroke::new(1.0_f32, PRIMARY_BLUE)
+                    Stroke::new(1.0_f32, p.primary)
                 } else {
-                    Stroke::new(1.0_f32, BORDER_DEFAULT)
+                    Stroke::new(1.0_f32, p.border_default)
                 })
                 .corner_radius(CornerRadius::same(RADIUS_SM));
 
@@ -245,7 +243,7 @@ pub fn render_gateway_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ct
             ui.label(
                 RichText::new("Postman: Body -> form-data -> prompt (Text), model (Text), files (File — supports multiple images/PDFs up to 50 MB).")
                     .size(11.8)
-                    .color(PRIMARY_BLUE),
+                    .color(p.primary),
             );
         }
 
@@ -263,6 +261,7 @@ pub fn render_vibecode_screen(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
+    let p = Palette::of(ui);
     let base_url = app.current_base_url();
     let base_v1 = format!("{base_url}/v1");
     let swagger_url = format!("{base_url}/docs");
@@ -280,14 +279,14 @@ pub fn render_vibecode_screen(
                     RichText::new("OpenAI-Compatible Configuration (Cline / Roo Code / Continue)")
                         .size(15.0)
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
                 ui.label(
                     RichText::new(
                         "Copy these values directly into your IDE coding agent settings.",
                     )
                     .size(12.0)
-                    .color(INK_MUTED),
+                    .color(p.ink_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -328,16 +327,16 @@ pub fn render_vibecode_screen(
                     RichText::new("Interactive Swagger UI & OpenAPI 3.0.3")
                         .size(15.0)
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
                 ui.label(
                     RichText::new("Explore endpoints, test multi-file form-data uploads, and inspect live schemas.")
                         .size(12.0)
-                        .color(INK_MUTED),
+                        .color(p.ink_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "Open Swagger UI", PRIMARY_BLUE, 136.0).clicked() {
+                if primary_button(ui, "Open Swagger UI", p.primary, 136.0).clicked() {
                     if app.server.is_none() {
                         app.toggle_server();
                     }
@@ -363,6 +362,7 @@ pub fn render_vibecode_screen(
 // 3. MCP & Tools Screen
 // ============================================================================
 pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let p = Palette::of(ui);
     let is_running = app.server.is_some();
     let mcp_url = format!("{}/mcp", app.current_base_url());
     let mcp_json = format!(
@@ -376,12 +376,12 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
                     RichText::new("Built-in MCP Server (Streamable HTTP JSON-RPC 2.0)")
                         .size(15.0)
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
                 ui.label(
                     RichText::new("Connect Antigravity, Cursor, Claude Desktop, or any MCP client directly to this gateway.")
                         .size(12.0)
-                        .color(INK_MUTED),
+                        .color(p.ink_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -391,7 +391,7 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
                     if is_running { Tone::Success } else { Tone::Danger },
                     true,
                 );
-                if primary_button(ui, "Copy MCP JSON", PRIMARY_BLUE, 120.0).clicked() {
+                if primary_button(ui, "Copy MCP JSON", p.primary, 120.0).clicked() {
                     ctx.copy_text(mcp_json.clone());
                     app.set_toast("Copied MCP JSON config", Tone::Success);
                 }
@@ -409,7 +409,7 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
             RichText::new("Exposed MCP Tools")
                 .size(12.5)
                 .strong()
-                .color(INK_SECONDARY),
+                .color(p.ink_secondary),
         );
         ui.add_space(SPACE_XS);
 
@@ -457,7 +457,7 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
             RichText::new("External MCP Servers for OpenCode (opencode.json)")
                 .size(15.0)
                 .strong()
-                .color(INK_PRIMARY),
+                .color(p.ink_primary),
         );
         ui.label(
             RichText::new(format!(
@@ -465,7 +465,7 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
                 app.workdir
             ))
             .size(12.0)
-            .color(INK_MUTED),
+            .color(p.ink_muted),
         );
 
         ui.add_space(SPACE_MD);
@@ -492,7 +492,7 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
                     })
                     .desired_width((ui.available_width() - 95.0).max(200.0)),
             );
-            if primary_button(ui, "Add", PRIMARY_BLUE, 72.0).clicked() {
+            if primary_button(ui, "Add", p.primary, 72.0).clicked() {
                 let name = app.new_mcp_name.trim().to_string();
                 let target = app.new_mcp_target.trim().to_string();
                 if !name.is_empty() && !target.is_empty() {
@@ -526,8 +526,8 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
             let mut remove_idx: Option<usize> = None;
             for (i, entry) in app.mcp_servers.iter_mut().enumerate() {
                 egui::Frame::new()
-                    .fill(SURFACE_MUTED)
-                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                    .fill(p.surface_muted)
+                    .stroke(Stroke::new(1.0_f32, p.border_default))
                     .corner_radius(CornerRadius::same(RADIUS_MD))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -545,11 +545,11 @@ pub fn render_mcp_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &
                                 Tone::Primary,
                                 false,
                             );
-                            ui.label(RichText::new(&entry.name).strong().color(INK_PRIMARY));
+                            ui.label(RichText::new(&entry.name).strong().color(p.ink_primary));
                             ui.label(
                                 RichText::new(&entry.target)
                                     .font(FontId::monospace(11.8))
-                                    .color(INK_SECONDARY),
+                                    .color(p.ink_secondary),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -586,6 +586,7 @@ pub fn render_inspector_screen(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
+    let p = Palette::of(ui);
     let (total, ok, err, avg_ms) = app.history.stats();
     let records = app.history.snapshot();
 
@@ -628,7 +629,7 @@ pub fn render_inspector_screen(
                 RichText::new(format!("Request History ({}/100)", records.len()))
                     .size(15.0)
                     .strong()
-                    .color(INK_PRIMARY),
+                    .color(p.ink_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if secondary_button(ui, "Clear History", 104.0).clicked() {
@@ -647,8 +648,8 @@ pub fn render_inspector_screen(
             );
         } else {
             egui::Frame::new()
-                .fill(SURFACE_MUTED)
-                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                .fill(p.surface_muted)
+                .stroke(Stroke::new(1.0_f32, p.border_default))
                 .corner_radius(CornerRadius::same(RADIUS_MD))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
@@ -676,15 +677,15 @@ pub fn render_inspector_screen(
                                 let btn = egui::Button::new(
                                     RichText::new(label)
                                         .font(FontId::monospace(12.0))
-                                        .color(if rec.ok { INK_PRIMARY } else { DANGER_RED }),
+                                        .color(if rec.ok { p.ink_primary } else { p.danger }),
                                 )
                                 .fill(if selected {
-                                    PRIMARY_BLUE_SOFT
+                                    p.primary_soft
                                 } else {
                                     Color32::TRANSPARENT
                                 })
                                 .stroke(if selected {
-                                    Stroke::new(1.0_f32, PRIMARY_BLUE)
+                                    Stroke::new(1.0_f32, p.primary)
                                 } else {
                                     Stroke::NONE
                                 })
@@ -714,7 +715,7 @@ pub fn render_inspector_screen(
                         ))
                         .size(13.5)
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                     );
                     if rec.files_count > 0 {
                         status_indicator(
@@ -734,7 +735,7 @@ pub fn render_inspector_screen(
                 ui.label(
                     RichText::new(format!("Prompt: {}", rec.prompt_preview))
                         .size(12.0)
-                        .color(INK_SECONDARY),
+                        .color(p.ink_secondary),
                 );
                 ui.add_space(SPACE_SM);
                 code_block(ui, &rec.reply_preview, 7);
@@ -744,13 +745,14 @@ pub fn render_inspector_screen(
 }
 
 // ============================================================================
-// 5. Playground Screen (Modern Chat + Image Thumbnails + Keyboard Send)
+// 5. Playground Screen
 // ============================================================================
 pub fn render_playground_screen(
     app: &mut OpenCodeDesktopApp,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
+    let p = Palette::of(ui);
     let supports_vision = is_vision_model(&app.default_model);
     let busy = *app.test_busy.lock().unwrap();
 
@@ -760,7 +762,7 @@ pub fn render_playground_screen(
                 RichText::new("Interactive AI Playground")
                     .size(15.0)
                     .strong()
-                    .color(INK_PRIMARY),
+                    .color(p.ink_primary),
             );
             ui.add_space(SPACE_SM);
             status_indicator(ui, &app.default_model, Tone::Primary, false);
@@ -779,11 +781,10 @@ pub fn render_playground_screen(
 
         ui.add_space(SPACE_MD);
 
-        // Chat transcript area
         let messages = app.chat_messages.lock().unwrap().clone();
         egui::Frame::new()
-            .fill(CANVAS_BG)
-            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .fill(p.canvas_bg)
+            .stroke(Stroke::new(1.0_f32, p.border_default))
             .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
@@ -806,12 +807,12 @@ pub fn render_playground_screen(
                         } else {
                             for msg in &messages {
                                 let is_user = msg.role == "user";
-                                let fill = if is_user { PRIMARY_BLUE } else { SURFACE_BG };
-                                let fg = if is_user { Color32::WHITE } else { INK_PRIMARY };
+                                let fill = if is_user { p.primary } else { p.surface_bg };
+                                let fg = if is_user { Color32::WHITE } else { p.ink_primary };
                                 let stroke = if is_user {
                                     Stroke::NONE
                                 } else {
-                                    Stroke::new(1.0_f32, BORDER_DEFAULT)
+                                    Stroke::new(1.0_f32, p.border_default)
                                 };
 
                                 egui::Frame::new()
@@ -829,7 +830,7 @@ pub fn render_playground_screen(
                                                     .color(if is_user {
                                                         Color32::from_rgb(219, 234, 254)
                                                     } else {
-                                                        INK_MUTED
+                                                        p.ink_muted
                                                     }),
                                             );
                                             if !is_user {
@@ -841,7 +842,7 @@ pub fn render_playground_screen(
                                                                 egui::Button::new(
                                                                     RichText::new("Copy")
                                                                         .size(11.0)
-                                                                        .color(INK_SECONDARY),
+                                                                        .color(p.ink_secondary),
                                                                 )
                                                                 .frame(false),
                                                             )
@@ -868,10 +869,9 @@ pub fn render_playground_screen(
 
         ui.add_space(SPACE_MD);
 
-        // Vision Attachment Bar + Live Image Thumbnail Previews
         if supports_vision {
             ui.horizontal(|ui| {
-                if primary_button(ui, "Attach Images / PDF...", VISION_VIOLET, 165.0).clicked() {
+                if primary_button(ui, "Attach Images / PDF...", p.vision, 165.0).clicked() {
                     if let Some(paths) = rfd::FileDialog::new()
                         .set_title("Select Images or PDF files")
                         .add_filter(
@@ -882,8 +882,8 @@ pub fn render_playground_screen(
                         .pick_files()
                     {
                         let mut added = 0;
-                        for p in paths {
-                            let s = p.to_string_lossy().to_string();
+                        for p_item in paths {
+                            let s = p_item.to_string_lossy().to_string();
                             if !app.test_files.contains(&s) {
                                 app.test_files.push(s);
                                 added += 1;
@@ -900,9 +900,9 @@ pub fn render_playground_screen(
                         .desired_width((ui.available_width() - 150.0).max(160.0)),
                 );
                 if secondary_button(ui, "+ Add", 64.0).clicked() {
-                    let p = app.test_file_input.trim().to_string();
-                    if !p.is_empty() && !app.test_files.contains(&p) {
-                        app.test_files.push(p);
+                    let path_str = app.test_file_input.trim().to_string();
+                    if !path_str.is_empty() && !app.test_files.contains(&path_str) {
+                        app.test_files.push(path_str);
                         app.test_file_input.clear();
                     }
                 }
@@ -923,8 +923,8 @@ pub fn render_playground_screen(
                             .unwrap_or_else(|| path.clone());
                         let thumb = app.get_or_load_thumbnail(ctx, path);
                         egui::Frame::new()
-                            .fill(SURFACE_MUTED)
-                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                            .fill(p.surface_muted)
+                            .stroke(Stroke::new(1.0_f32, p.border_strong))
                             .corner_radius(CornerRadius::same(RADIUS_MD))
                             .inner_margin(Margin::same(6))
                             .show(ui, |ui| {
@@ -936,11 +936,11 @@ pub fn render_playground_screen(
                                                 .corner_radius(CornerRadius::same(4)),
                                         );
                                     }
-                                    ui.label(RichText::new(short).size(11.5).color(INK_PRIMARY));
+                                    ui.label(RichText::new(short).size(11.5).color(p.ink_primary));
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("✕").size(11.0).color(DANGER_RED),
+                                                RichText::new("✕").size(11.0).color(p.danger),
                                             )
                                             .frame(false),
                                         )
@@ -959,7 +959,6 @@ pub fn render_playground_screen(
             ui.add_space(SPACE_SM);
         }
 
-        // Composer input + keyboard shortcut (Cmd/Ctrl + Enter)
         let input_resp = ui.add(
             egui::TextEdit::multiline(&mut app.test_prompt)
                 .desired_rows(3)
@@ -975,7 +974,7 @@ pub fn render_playground_screen(
             ui.label(
                 RichText::new("Shortcut: Cmd/Ctrl + Enter to send")
                     .size(11.5)
-                    .color(INK_MUTED),
+                    .color(p.ink_muted),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let send_clicked = ui
@@ -991,7 +990,7 @@ pub fn render_playground_screen(
                             .strong()
                             .color(Color32::WHITE),
                         )
-                        .fill(PRIMARY_BLUE)
+                        .fill(p.primary)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(RADIUS_SM))
                         .min_size(Vec2::new(130.0, 32.0)),
@@ -1014,6 +1013,7 @@ pub fn render_settings_screen(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
+    let p = Palette::of(ui);
     let is_running = app.server.is_some();
     let dl = app.download_status.lock().unwrap().clone();
 
@@ -1025,14 +1025,14 @@ pub fn render_settings_screen(
                     RichText::new("OpenCode Engine Management")
                         .size(15.0)
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
                 ui.label(
                     RichText::new(
                         "Automatically managed per platform (macOS Universal & Windows x64).",
                     )
                     .size(12.0)
-                    .color(INK_MUTED),
+                    .color(p.ink_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1049,7 +1049,7 @@ pub fn render_settings_screen(
                             .strong()
                             .color(Color32::WHITE),
                         )
-                        .fill(PRIMARY_BLUE)
+                        .fill(p.primary)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(RADIUS_SM))
                         .min_size(Vec2::new(172.0, 30.0)),
@@ -1069,14 +1069,59 @@ pub fn render_settings_screen(
 
     ui.add_space(SPACE_MD);
 
-    // Section 2: Gateway & Application Preferences
+    // Section 2: Appearance (Light / Dark Mode)
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Appearance").size(15.0).strong().color(p.ink_primary));
+                ui.label(
+                    RichText::new("Switch between Light Mode (clean workspace) and Dark Mode (obsidian slate).")
+                        .size(12.0)
+                        .color(p.ink_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dark_btn = egui::Button::new(
+                    RichText::new("Dark Mode")
+                        .size(12.5)
+                        .color(if app.dark_mode { Color32::WHITE } else { p.ink_primary }),
+                )
+                .fill(if app.dark_mode { p.primary } else { p.surface_muted })
+                .stroke(Stroke::new(1.0_f32, if app.dark_mode { p.primary } else { p.border_strong }))
+                .corner_radius(CornerRadius::same(RADIUS_SM))
+                .min_size(Vec2::new(96.0, 30.0));
+
+                if ui.add(dark_btn).clicked() && !app.dark_mode {
+                    app.set_dark_mode(ctx, true);
+                }
+
+                let light_btn = egui::Button::new(
+                    RichText::new("Light Mode")
+                        .size(12.5)
+                        .color(if !app.dark_mode { Color32::WHITE } else { p.ink_primary }),
+                )
+                .fill(if !app.dark_mode { p.primary } else { p.surface_muted })
+                .stroke(Stroke::new(1.0_f32, if !app.dark_mode { p.primary } else { p.border_strong }))
+                .corner_radius(CornerRadius::same(RADIUS_SM))
+                .min_size(Vec2::new(96.0, 30.0));
+
+                if ui.add(light_btn).clicked() && app.dark_mode {
+                    app.set_dark_mode(ctx, false);
+                }
+            });
+        });
+    });
+
+    ui.add_space(SPACE_MD);
+
+    // Section 3: Gateway & Application Preferences
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Gateway & Security Configuration")
                     .size(15.0)
                     .strong()
-                    .color(INK_PRIMARY),
+                    .color(p.ink_primary),
             );
             if is_running {
                 ui.add_space(SPACE_SM);
@@ -1094,7 +1139,7 @@ pub fn render_settings_screen(
             .num_columns(2)
             .spacing([18.0, 10.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Host & Port").color(INK_SECONDARY));
+                ui.label(RichText::new("Host & Port").color(p.ink_secondary));
                 ui.horizontal(|ui| {
                     ui.add_enabled(
                         !is_running,
@@ -1108,14 +1153,14 @@ pub fn render_settings_screen(
                 });
                 ui.end_row();
 
-                ui.label(RichText::new("OpenCode Binary").color(INK_SECONDARY));
+                ui.label(RichText::new("OpenCode Binary").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::TextEdit::singleline(&mut app.opencode_bin).desired_width(340.0),
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Attach URL (optional)").color(INK_SECONDARY));
+                ui.label(RichText::new("Attach URL (optional)").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::TextEdit::singleline(&mut app.attach_url)
@@ -1124,21 +1169,21 @@ pub fn render_settings_screen(
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Sandbox Directory").color(INK_SECONDARY));
+                ui.label(RichText::new("Sandbox Directory").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::TextEdit::singleline(&mut app.workdir).desired_width(340.0),
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Request Timeout (s)").color(INK_SECONDARY));
+                ui.label(RichText::new("Request Timeout (s)").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::TextEdit::singleline(&mut app.timeout_text).desired_width(90.0),
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Bearer API Key").color(INK_SECONDARY));
+                ui.label(RichText::new("Bearer API Key").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::TextEdit::singleline(&mut app.api_key)
@@ -1148,14 +1193,14 @@ pub fn render_settings_screen(
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Startup Preference").color(INK_SECONDARY));
+                ui.label(RichText::new("Startup Preference").color(p.ink_secondary));
                 ui.checkbox(
                     &mut app.auto_start_server,
                     "Auto-start Gateway Server on app launch",
                 );
                 ui.end_row();
 
-                ui.label(RichText::new("Performance").color(INK_SECONDARY));
+                ui.label(RichText::new("Performance").color(p.ink_secondary));
                 ui.add_enabled(
                     !is_running,
                     egui::Checkbox::new(
@@ -1168,7 +1213,7 @@ pub fn render_settings_screen(
 
         ui.add_space(SPACE_MD);
         ui.horizontal(|ui| {
-            if primary_button(ui, "Save Configuration", SUCCESS_GREEN, 150.0).clicked() {
+            if primary_button(ui, "Save Configuration", p.success, 150.0).clicked() {
                 app.persist_current_config();
                 app.set_toast(
                     "Configuration saved to ~/.opencode-local-bridge/config.json",
@@ -1183,6 +1228,7 @@ pub fn render_settings_screen(
 // 7. Live Logs Screen
 // ============================================================================
 pub fn render_logs_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let p = Palette::of(ui);
     let lines = app.logs.snapshot();
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1190,7 +1236,7 @@ pub fn render_logs_screen(app: &mut OpenCodeDesktopApp, ui: &mut egui::Ui, ctx: 
                 RichText::new(format!("Live Gateway Logs ({} entries)", lines.len()))
                     .size(15.0)
                     .strong()
-                    .color(INK_PRIMARY),
+                    .color(p.ink_primary),
             );
         });
         ui.add_space(SPACE_SM);

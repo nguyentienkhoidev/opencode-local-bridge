@@ -13,25 +13,26 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub fn colors(self) -> (Color32, Color32) {
+    pub fn colors(self, p: &Palette) -> (Color32, Color32) {
         match self {
-            Tone::Primary => (PRIMARY_BLUE, PRIMARY_BLUE_SOFT),
-            Tone::Success => (SUCCESS_GREEN, SUCCESS_SOFT),
-            Tone::Danger => (DANGER_RED, DANGER_SOFT),
-            Tone::Warning => (WARNING_AMBER, WARNING_SOFT),
-            Tone::Vision => (VISION_VIOLET, VISION_SOFT),
-            Tone::Neutral => (INK_SECONDARY, SURFACE_MUTED),
+            Tone::Primary => (p.primary, p.primary_soft),
+            Tone::Success => (p.success, p.success_soft),
+            Tone::Danger => (p.danger, p.danger_soft),
+            Tone::Warning => (p.warning, p.warning_soft),
+            Tone::Vision => (p.vision, p.vision_soft),
+            Tone::Neutral => (p.ink_secondary, p.surface_muted),
         }
     }
 }
 
 /// Reusable elevated Enterprise card container.
 pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = Palette::of(ui);
     egui::Frame::new()
-        .fill(SURFACE_BG)
-        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .fill(p.surface_bg)
+        .stroke(Stroke::new(1.0_f32, p.border_default))
         .corner_radius(CornerRadius::same(RADIUS_LG))
-        .shadow(card_shadow())
+        .shadow(p.card_shadow())
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -41,8 +42,10 @@ pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 
 /// Component: StatusIndicator — semantic status pill with optional dot.
 pub fn status_indicator(ui: &mut egui::Ui, label: &str, tone: Tone, show_dot: bool) {
-    let (fg, bg) = tone.colors();
-    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65);
+    let p = Palette::of(ui);
+    let (fg, bg) = tone.colors(&p);
+    let border =
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), if p.dark { 110 } else { 65 });
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
@@ -60,20 +63,21 @@ pub fn status_indicator(ui: &mut egui::Ui, label: &str, tone: Tone, show_dot: bo
 
 /// Component: StatusCard — clean metric/KPI card.
 pub fn status_card(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str, tone: Tone) {
-    let (fg, _) = tone.colors();
+    let p = Palette::of(ui);
+    let (fg, _) = tone.colors(&p);
     egui::Frame::new()
-        .fill(SURFACE_BG)
-        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .fill(p.surface_bg)
+        .stroke(Stroke::new(1.0_f32, p.border_default))
         .corner_radius(CornerRadius::same(RADIUS_LG))
-        .shadow(card_shadow())
+        .shadow(p.card_shadow())
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(11.0).strong().color(INK_MUTED));
+            ui.label(RichText::new(title).size(11.0).strong().color(p.ink_muted));
             ui.add_space(6.0);
             ui.label(RichText::new(value).size(18.0).strong().color(fg));
             ui.add_space(3.0);
-            ui.label(RichText::new(subtitle).size(11.5).color(INK_SECONDARY));
+            ui.label(RichText::new(subtitle).size(11.5).color(p.ink_secondary));
         });
 }
 
@@ -95,10 +99,11 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, fill: Color32, min_w: f32)
 
 /// Secondary outlined Enterprise button.
 pub fn secondary_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let p = Palette::of(ui);
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(INK_PRIMARY))
-            .fill(SURFACE_BG)
-            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        egui::Button::new(RichText::new(label).size(12.5).color(p.ink_primary))
+            .fill(p.surface_bg)
+            .stroke(Stroke::new(1.0_f32, p.border_strong))
             .corner_radius(CornerRadius::same(RADIUS_SM))
             .min_size(Vec2::new(min_w, 30.0)),
     )
@@ -122,18 +127,19 @@ pub fn configuration_field(
     value: &str,
     copy_label: &str,
 ) -> bool {
+    let p = Palette::of(ui);
     let mut copied = false;
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(130.0, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(RichText::new(label).size(12.5).color(INK_SECONDARY));
+                ui.label(RichText::new(label).size(12.5).color(p.ink_secondary));
             },
         );
         egui::Frame::new()
-            .fill(SURFACE_MUTED)
-            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .fill(p.surface_muted)
+            .stroke(Stroke::new(1.0_f32, p.border_default))
             .corner_radius(CornerRadius::same(RADIUS_SM))
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
@@ -141,7 +147,7 @@ pub fn configuration_field(
                 ui.label(
                     RichText::new(value)
                         .font(FontId::monospace(12.5))
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
             });
         if copy_button(ui, ctx, copy_label, value) {
@@ -151,18 +157,19 @@ pub fn configuration_field(
     copied
 }
 
-/// Component: CodeBlock — dark high-contrast terminal block inside light workspace.
+/// Component: CodeBlock — dark high-contrast terminal block.
 pub fn code_block(ui: &mut egui::Ui, code: &str, rows: usize) {
+    let p = Palette::of(ui);
     egui::Frame::new()
-        .fill(CODE_BG)
-        .stroke(Stroke::new(1.0_f32, SIDEBAR_BORDER))
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0_f32, p.sidebar_border))
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut code.to_string().as_str())
                     .font(FontId::monospace(12.5))
-                    .text_color(CODE_ACCENT)
+                    .text_color(p.code_accent)
                     .desired_width(f32::INFINITY)
                     .desired_rows(rows)
                     .frame(false),
@@ -170,7 +177,7 @@ pub fn code_block(ui: &mut egui::Ui, code: &str, rows: usize) {
         });
 }
 
-/// Component: ToolCard — enterprise card describing an MCP tool or integration capability.
+/// Component: ToolCard — enterprise card describing an MCP tool.
 pub fn tool_card(
     ui: &mut egui::Ui,
     name: &str,
@@ -178,9 +185,10 @@ pub fn tool_card(
     badge_text: &str,
     badge_tone: Tone,
 ) {
+    let p = Palette::of(ui);
     egui::Frame::new()
-        .fill(SURFACE_MUTED)
-        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .fill(p.surface_muted)
+        .stroke(Stroke::new(1.0_f32, p.border_default))
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -190,36 +198,41 @@ pub fn tool_card(
                     RichText::new(name)
                         .font(FontId::monospace(12.5))
                         .strong()
-                        .color(INK_PRIMARY),
+                        .color(p.ink_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     status_indicator(ui, badge_text, badge_tone, false);
                 });
             });
             ui.add_space(4.0);
-            ui.label(RichText::new(description).size(12.0).color(INK_SECONDARY));
+            ui.label(RichText::new(description).size(12.0).color(p.ink_secondary));
         });
 }
 
-/// Component: EmptyState — clean centered placeholder when a list has no items.
+/// Component: EmptyState — clean centered placeholder.
 pub fn empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    let p = Palette::of(ui);
     egui::Frame::new()
-        .fill(SURFACE_MUTED)
-        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .fill(p.surface_muted)
+        .stroke(Stroke::new(1.0_f32, p.border_default))
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::symmetric(20, 24))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(title).size(13.5).strong().color(INK_PRIMARY));
+                ui.label(
+                    RichText::new(title)
+                        .size(13.5)
+                        .strong()
+                        .color(p.ink_primary),
+                );
                 ui.add_space(4.0);
-                ui.label(RichText::new(subtitle).size(12.0).color(INK_MUTED));
+                ui.label(RichText::new(subtitle).size(12.0).color(p.ink_muted));
             });
         });
 }
 
 /// Component: ModelSelector — searchable, filterable hot-switch model picker.
-/// Returns `Some(selected_model)` if the user clicked a model.
 pub fn model_selector(
     ui: &mut egui::Ui,
     models: &[String],
@@ -227,6 +240,8 @@ pub fn model_selector(
     search: &mut String,
     only_vision: &mut bool,
 ) -> Option<String> {
+    let p = Palette::of(ui);
+
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(search)
@@ -247,7 +262,7 @@ pub fn model_selector(
         if ui
             .selectable_label(
                 *only_vision,
-                RichText::new("Vision Only").size(12.0).color(VISION_VIOLET),
+                RichText::new("Vision Only").size(12.0).color(p.vision),
             )
             .clicked()
         {
@@ -279,8 +294,8 @@ pub fn model_selector(
     }
 
     egui::Frame::new()
-        .fill(SURFACE_MUTED)
-        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .fill(p.surface_muted)
+        .stroke(Stroke::new(1.0_f32, p.border_default))
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
@@ -297,16 +312,16 @@ pub fn model_selector(
 
                         ui.horizontal(|ui| {
                             let row_fill = if selected {
-                                PRIMARY_BLUE_SOFT
+                                p.primary_soft
                             } else {
                                 Color32::TRANSPARENT
                             };
                             let row_stroke = if selected {
-                                Stroke::new(1.0_f32, PRIMARY_BLUE)
+                                Stroke::new(1.0_f32, p.primary)
                             } else {
                                 Stroke::NONE
                             };
-                            let text_color = if selected { PRIMARY_BLUE } else { INK_PRIMARY };
+                            let text_color = if selected { p.primary } else { p.ink_primary };
                             let prefix = if selected { "●  " } else { "○  " };
 
                             let btn = egui::Button::new(
@@ -353,6 +368,7 @@ pub fn log_viewer(
     search: &mut String,
     auto_scroll: &mut bool,
 ) -> (bool, bool) {
+    let p = Palette::of(ui);
     let mut cleared = false;
     let mut copied = false;
 
@@ -408,8 +424,8 @@ pub fn log_viewer(
         .collect();
 
     egui::Frame::new()
-        .fill(CODE_BG)
-        .stroke(Stroke::new(1.0_f32, SIDEBAR_BORDER))
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0_f32, p.sidebar_border))
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -424,7 +440,7 @@ pub fn log_viewer(
                             RichText::new("No log entries match the current filter.")
                                 .monospace()
                                 .size(12.0)
-                                .color(SIDEBAR_MUTED),
+                                .color(p.sidebar_muted),
                         );
                     } else {
                         for line in visible {
@@ -436,7 +452,7 @@ pub fn log_viewer(
                             {
                                 Color32::from_rgb(52, 211, 153)
                             } else {
-                                CODE_TEXT
+                                p.code_text
                             };
                             ui.label(RichText::new(line).monospace().size(12.0).color(color));
                         }
@@ -447,8 +463,7 @@ pub fn log_viewer(
     (cleared, copied)
 }
 
-/// Component: ConfirmationDialog — modal confirmation before destructive actions.
-/// Returns `Some(true)` if confirmed, `Some(false)` if cancelled, `None` if still open.
+/// Component: ConfirmationDialog — modal confirmation before stopping server.
 pub fn confirmation_dialog(
     ctx: &egui::Context,
     title: &str,
@@ -462,12 +477,13 @@ pub fn confirmation_dialog(
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(380.0, 120.0))
         .show(ctx, |ui| {
+            let p = Palette::of(ui);
             ui.add_space(4.0);
-            ui.label(RichText::new(message).size(13.0).color(INK_SECONDARY));
+            ui.label(RichText::new(message).size(13.0).color(p.ink_secondary));
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, confirm_label, DANGER_RED, 110.0).clicked() {
+                    if primary_button(ui, confirm_label, p.danger, 110.0).clicked() {
                         decision = Some(true);
                     }
                     if secondary_button(ui, "Cancel", 80.0).clicked() {
@@ -481,7 +497,8 @@ pub fn confirmation_dialog(
 
 /// Component: ToastNotification — subtle enterprise status toast banner.
 pub fn toast_notification(ui: &mut egui::Ui, msg: &str, tone: Tone) {
-    let (fg, bg) = tone.colors();
+    let p = Palette::of(ui);
+    let (fg, bg) = tone.colors(&p);
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, fg))
