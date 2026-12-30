@@ -610,7 +610,7 @@ pub async fn invoke_opencode(
 
     if let Some(url) = &config.attach_url {
         if !url.trim().is_empty() {
-            cmd.arg("--attach").arg(url.trim());
+            cmd.arg("--server").arg(url.trim());
         }
     }
 
@@ -2024,7 +2024,7 @@ async fn stream_openai_realtime(
             .arg("json");
         if let Some(url) = &state.config.attach_url {
             if !url.trim().is_empty() {
-                cmd.arg("--attach").arg(url.trim());
+                cmd.arg("--server").arg(url.trim());
             }
         }
         for fp in &attach_files {
