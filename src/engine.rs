@@ -78,7 +78,9 @@ pub fn find_existing_opencode() -> Option<PathBuf> {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
     let sys_candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
-        vec![PathBuf::from(format!("{home}\\.opencode\\bin\\opencode.exe"))]
+        vec![PathBuf::from(format!(
+            "{home}\\.opencode\\bin\\opencode.exe"
+        ))]
     } else {
         vec![
             PathBuf::from(format!("{home}/.opencode/bin/opencode")),
@@ -145,9 +147,8 @@ pub async fn download_and_install_opencode(
         _ => ("2.7.0".to_string(), "@opencode".to_string()),
     };
 
-    let tar_url = format!(
-        "https://registry.npmjs.org/{scope}/cli-{target}/-/cli-{target}-{version}.tgz"
-    );
+    let tar_url =
+        format!("https://registry.npmjs.org/{scope}/cli-{target}/-/cli-{target}-{version}.tgz");
 
     {
         let mut s = status.lock().unwrap();
@@ -216,8 +217,8 @@ pub async fn download_and_install_opencode(
     let target_bin_name = bin_name.to_string();
 
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let tgz_file = fs::File::open(&tgz_for_extract)
-            .map_err(|e| format!("Không mở được file tgz: {e}"))?;
+        let tgz_file =
+            fs::File::open(&tgz_for_extract).map_err(|e| format!("Không mở được file tgz: {e}"))?;
         let gz = GzDecoder::new(tgz_file);
         let mut archive = Archive::new(gz);
 
@@ -269,8 +270,12 @@ pub async fn download_and_install_opencode(
         if dest_for_extract.exists() {
             let _ = fs::remove_file(&dest_for_extract);
         }
-        fs::rename(&tmp_bin, &dest_for_extract)
-            .map_err(|e| format!("Không di chuyển được binary vào {:?}: {e}", dest_for_extract))?;
+        fs::rename(&tmp_bin, &dest_for_extract).map_err(|e| {
+            format!(
+                "Không di chuyển được binary vào {:?}: {e}",
+                dest_for_extract
+            )
+        })?;
 
         Ok(())
     })

@@ -280,7 +280,7 @@ struct SimpleChatResponse {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpServerEntry {
     pub name: String,
-    pub kind: String, // "local" | "remote"
+    pub kind: String,   // "local" | "remote"
     pub target: String, // command string (local) or URL (remote)
     pub enabled: bool,
 }
@@ -304,7 +304,10 @@ pub fn load_opencode_mcp_config(workdir: &PathBuf) -> Vec<McpServerEntry> {
             .and_then(|t| t.as_str())
             .unwrap_or("local")
             .to_string();
-        let enabled = spec.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+        let enabled = spec
+            .get("enabled")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
         let target = if kind == "remote" {
             spec.get("url")
                 .and_then(|u| u.as_str())
@@ -331,7 +334,10 @@ pub fn load_opencode_mcp_config(workdir: &PathBuf) -> Vec<McpServerEntry> {
     out
 }
 
-pub fn save_opencode_mcp_config(workdir: &PathBuf, entries: &[McpServerEntry]) -> Result<(), String> {
+pub fn save_opencode_mcp_config(
+    workdir: &PathBuf,
+    entries: &[McpServerEntry],
+) -> Result<(), String> {
     fs::create_dir_all(workdir)
         .map_err(|e| format!("Không tạo được thư mục {:?}: {e}", workdir))?;
     let mut mcp_map = serde_json::Map::new();
@@ -351,10 +357,7 @@ pub fn save_opencode_mcp_config(workdir: &PathBuf, entries: &[McpServerEntry]) -
                 }),
             );
         } else {
-            let cmd_parts: Vec<String> = target
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect();
+            let cmd_parts: Vec<String> = target.split_whitespace().map(|s| s.to_string()).collect();
             mcp_map.insert(
                 name.to_string(),
                 json!({
@@ -457,11 +460,15 @@ pub async fn start_server(
                 warm_daemon_active = true;
                 let url = format!("http://127.0.0.1:{daemon_port}");
                 config.attach_url = Some(url.clone());
-                logs.push(format!("Warm Daemon `opencode serve` đã khởi chạy tại {url}"));
+                logs.push(format!(
+                    "Warm Daemon `opencode serve` đã khởi chạy tại {url}"
+                ));
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
             Err(e) => {
-                logs.push(format!("Không bật được Warm Daemon (chuyển sang chế độ thường): {e}"));
+                logs.push(format!(
+                    "Không bật được Warm Daemon (chuyển sang chế độ thường): {e}"
+                ));
             }
         }
     }
@@ -582,9 +589,7 @@ pub async fn invoke_opencode(
     // An toàn cho Cline / Vibecode trên Windows (tránh giới hạn 32KB command-line):
     // Nếu prompt dài (> 12KB), ghi ra file tạm và gắn qua --file
     let cli_prompt = if prompt.len() > 12_000 {
-        let prompt_file = config
-            .workdir
-            .join(format!("prompt_{}.md", Uuid::new_v4()));
+        let prompt_file = config.workdir.join(format!("prompt_{}.md", Uuid::new_v4()));
         fs::write(&prompt_file, prompt)
             .map_err(|e| format!("Không ghi được file prompt tạm: {e}"))?;
         attach_files.push(prompt_file.clone());
@@ -1206,7 +1211,11 @@ async fn multipart_chat_handler(
             let ext = PathBuf::from(&orig_name)
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>())
+                .map(|s| {
+                    s.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "bin".to_string());
 
@@ -1339,10 +1348,7 @@ async fn mcp_jsonrpc_handler(
     }
 
     let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let method = body
-        .get("method")
-        .and_then(|m| m.as_str())
-        .unwrap_or("");
+    let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
 
     state.logs.push(format!("POST /mcp -> method={method}"));
@@ -1426,7 +1432,10 @@ async fn mcp_jsonrpc_handler(
 
         "tools/call" => {
             let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
             match tool_name {
                 "opencode_list_models" => {
@@ -1443,7 +1452,11 @@ async fn mcp_jsonrpc_handler(
                     .into_response()
                 }
                 "opencode_chat" => {
-                    let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim();
+                    let prompt = args
+                        .get("prompt")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("")
+                        .trim();
                     if prompt.is_empty() {
                         return Json(json!({
                             "jsonrpc": "2.0",
@@ -1459,7 +1472,9 @@ async fn mcp_jsonrpc_handler(
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| state.active_model.read().unwrap().clone());
 
-                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &[]).await {
+                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &[])
+                        .await
+                    {
                         Ok(reply) => Json(json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -1480,7 +1495,11 @@ async fn mcp_jsonrpc_handler(
                     }
                 }
                 "opencode_analyze_files" => {
-                    let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim();
+                    let prompt = args
+                        .get("prompt")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("")
+                        .trim();
                     let files: Vec<String> = args
                         .get("files")
                         .and_then(|f| f.as_array())
@@ -1509,7 +1528,9 @@ async fn mcp_jsonrpc_handler(
                         .into_response();
                     }
 
-                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &files).await {
+                    match invoke_opencode(&state.config, &state.semaphore, &model, prompt, &files)
+                        .await
+                    {
                         Ok(reply) => Json(json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -1578,11 +1599,7 @@ async fn openai_chat_handler(
         );
     }
 
-    let has_tools = req
-        .tools
-        .as_ref()
-        .map(|t| !t.is_empty())
-        .unwrap_or(false)
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
         && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
 
     let final_prompt = if has_tools {
@@ -1604,42 +1621,52 @@ async fn openai_chat_handler(
         return stream_openai_realtime(state, model, final_prompt, images, start).await;
     }
 
-    let reply =
-        match invoke_opencode(&state.config, &state.semaphore, &model, &final_prompt, &images).await
-        {
-            Ok(text) => {
-                let ms = start.elapsed().as_millis();
-                state.logs.push(format!("POST /v1/chat/completions OK ({ms} ms)"));
-                state.history.push(RequestRecord {
-                    id: Uuid::new_v4().simple().to_string()[..8].to_string(),
-                    time: short_time(),
-                    endpoint: "POST /v1/chat/completions".to_string(),
-                    model: model.clone(),
-                    ok: true,
-                    duration_ms: ms,
-                    files_count: images.len(),
-                    prompt_preview: truncate_str(&final_prompt, 240),
-                    reply_preview: truncate_str(&text, 2000),
-                });
-                text
-            }
-            Err(e) => {
-                let ms = start.elapsed().as_millis();
-                state.logs.push(format!("POST /v1/chat/completions ERR: {e}"));
-                state.history.push(RequestRecord {
-                    id: Uuid::new_v4().simple().to_string()[..8].to_string(),
-                    time: short_time(),
-                    endpoint: "POST /v1/chat/completions".to_string(),
-                    model,
-                    ok: false,
-                    duration_ms: ms,
-                    files_count: images.len(),
-                    prompt_preview: truncate_str(&final_prompt, 240),
-                    reply_preview: e.clone(),
-                });
-                return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
-            }
-        };
+    let reply = match invoke_opencode(
+        &state.config,
+        &state.semaphore,
+        &model,
+        &final_prompt,
+        &images,
+    )
+    .await
+    {
+        Ok(text) => {
+            let ms = start.elapsed().as_millis();
+            state
+                .logs
+                .push(format!("POST /v1/chat/completions OK ({ms} ms)"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /v1/chat/completions".to_string(),
+                model: model.clone(),
+                ok: true,
+                duration_ms: ms,
+                files_count: images.len(),
+                prompt_preview: truncate_str(&final_prompt, 240),
+                reply_preview: truncate_str(&text, 2000),
+            });
+            text
+        }
+        Err(e) => {
+            let ms = start.elapsed().as_millis();
+            state
+                .logs
+                .push(format!("POST /v1/chat/completions ERR: {e}"));
+            state.history.push(RequestRecord {
+                id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+                time: short_time(),
+                endpoint: "POST /v1/chat/completions".to_string(),
+                model,
+                ok: false,
+                duration_ms: ms,
+                files_count: images.len(),
+                prompt_preview: truncate_str(&final_prompt, 240),
+                reply_preview: e.clone(),
+            });
+            return error_response(StatusCode::BAD_GATEWAY, e, "opencode_error");
+        }
+    };
 
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_ts();
@@ -1874,10 +1901,9 @@ fn extract_content_and_images(val: &Value, images: &mut Vec<String>) -> String {
                         }
                     }
                     Some("image_url") => {
-                        if let Some(url) = item
-                            .get("image_url")
-                            .and_then(|u| u.get("url").and_then(|s| s.as_str()).or_else(|| u.as_str()))
-                        {
+                        if let Some(url) = item.get("image_url").and_then(|u| {
+                            u.get("url").and_then(|s| s.as_str()).or_else(|| u.as_str())
+                        }) {
                             images.push(url.to_string());
                         }
                     }
@@ -2065,7 +2091,11 @@ async fn stream_openai_realtime(
                             "finish_reason": Value::Null
                         }]
                     });
-                    if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                    if tx
+                        .send(Ok(Event::default().data(chunk.to_string())))
+                        .await
+                        .is_err()
+                    {
                         let _ = child.start_kill();
                         break;
                     }
@@ -2089,7 +2119,9 @@ async fn stream_openai_realtime(
                 "finish_reason": "stop"
             }]
         });
-        let _ = tx.send(Ok(Event::default().data(end_chunk.to_string()))).await;
+        let _ = tx
+            .send(Ok(Event::default().data(end_chunk.to_string())))
+            .await;
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
 
         let ms = start.elapsed().as_millis();
