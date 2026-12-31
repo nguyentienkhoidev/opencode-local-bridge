@@ -10,6 +10,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -1627,9 +1628,27 @@ async fn openai_chat_handler(
     ));
     let start = Instant::now();
 
-    // Real-time Token-by-Token SSE Streaming khi stream=true và không dùng tool calling
-    if req.stream && !has_tools {
-        return stream_openai_realtime(state, model, final_prompt, images, start).await;
+    // Real-time Token-by-Token SSE Streaming trực tiếp qua HTTP/SSE của Warm Daemon `opencode serve`
+    // (hỗ trợ cả chế độ Agent có `tools` nhờ smart lookahead `<tool_calls>`)
+    if req.stream && images.is_empty() {
+        if let (Some(daemon_url), Some(daemon_pw)) = (
+            state.config.attach_url.clone(),
+            state.config.daemon_password.clone(),
+        ) {
+            return stream_via_opencode_serve(
+                state,
+                daemon_url,
+                daemon_pw,
+                model,
+                final_prompt,
+                has_tools,
+                start,
+            )
+            .await;
+        }
+        if !has_tools {
+            return stream_openai_realtime(state, model, final_prompt, images, start).await;
+        }
     }
 
     let reply = match invoke_opencode(
@@ -1979,7 +1998,376 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Real-time SSE Streaming: đọc stdout từng dòng của `opencode run --format json` và đẩy ngay từng chunk.
+/// Real-time Token-by-Token SSE Streaming gọi trực tiếp HTTP + `/api/event` SSE của `opencode serve`.
+/// Hỗ trợ cả Agent mode (`has_tools == true`) bằng smart lookahead 14 ký tự đầu để phát hiện `<tool_calls>`.
+async fn stream_via_opencode_serve(
+    state: AppState,
+    daemon_url: String,
+    daemon_pw: String,
+    model: String,
+    prompt: String,
+    has_tools: bool,
+    start: Instant,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let created = unix_ts();
+
+    tokio::spawn(async move {
+        let _permit = match state.semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+
+        let client = reqwest::Client::new();
+        let base = daemon_url.trim_end_matches('/');
+
+        // 1. Mở sẵn SSE stream `/api/event` trước khi gửi prompt để không lỡ token đầu tiên
+        let sse_resp = match client
+            .get(format!("{base}/api/event"))
+            .basic_auth("opencode", Some(&daemon_pw))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let msg = format!("Warm Daemon /api/event trả lỗi {}", r.status());
+                state.logs.push(format!("SSE ERR: {msg}"));
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                return;
+            }
+            Err(e) => {
+                let msg = format!("Không kết nối được Warm Daemon /api/event: {e}");
+                state.logs.push(format!("SSE ERR: {msg}"));
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                return;
+            }
+        };
+
+        // 2. Tạo session mới trên Warm Daemon
+        let session_id = match client
+            .post(format!("{base}/api/session"))
+            .basic_auth("opencode", Some(&daemon_pw))
+            .json(&json!({}))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let body = r.text().await.unwrap_or_default();
+                serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data")
+                            .and_then(|d| d.get("id"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+
+        if session_id.is_empty() {
+            state
+                .logs
+                .push("SSE ERR: Không tạo được session trên opencode serve");
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
+        }
+
+        // 3. Gán đúng model cho session
+        let (provider_id, model_id) = match model.split_once('/') {
+            Some((p, m)) => (p.to_string(), m.to_string()),
+            None => ("opencode".to_string(), model.clone()),
+        };
+        let _ = client
+            .post(format!("{base}/api/session/{session_id}/model"))
+            .basic_auth("opencode", Some(&daemon_pw))
+            .json(&json!({
+                "model": {
+                    "providerID": provider_id,
+                    "modelID": model_id
+                }
+            }))
+            .send()
+            .await;
+
+        // 4. Gửi prompt bất đồng bộ vào session
+        let prompt_res = client
+            .post(format!("{base}/api/session/{session_id}/prompt"))
+            .basic_auth("opencode", Some(&daemon_pw))
+            .json(&json!({ "text": prompt }))
+            .send()
+            .await;
+
+        if let Err(e) = prompt_res {
+            state.logs.push(format!("SSE ERR gửi prompt: {e}"));
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
+        }
+
+        // 5. Đọc SSE real-time từng token cho đúng `session_id`
+        let mut byte_stream = sse_resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut full_reply = String::new();
+        let mut sent_role = false;
+
+        // Smart lookahead cho chế độ Agent có `tools`:
+        // - Nếu chưa chắc là `<tool_calls>`, đệm tối đa 14 ký tự đầu.
+        // - Ngay khi thấy không bắt đầu bằng `<`, xả buffer và stream từng token real-time!
+        let mut buffering_tools = has_tools;
+        let mut pending_buf = String::new();
+        let mut ok_finished = false;
+
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(state.config.timeout_secs.max(30));
+
+        'outer: loop {
+            let next_chunk = tokio::time::timeout_at(deadline, byte_stream.next()).await;
+            let Some(chunk_res) = (match next_chunk {
+                Ok(v) => v,
+                Err(_) => {
+                    state
+                        .logs
+                        .push("SSE ERR: Timeout chờ token từ opencode serve");
+                    break 'outer;
+                }
+            }) else {
+                break 'outer;
+            };
+
+            let Ok(bytes) = chunk_res else {
+                break 'outer;
+            };
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let raw_line = line_buf[..pos].trim_end_matches('\r').to_string();
+                line_buf.drain(..=pos);
+
+                let Some(json_str) = raw_line.strip_prefix("data:").map(|s| s.trim()) else {
+                    continue;
+                };
+                if json_str.is_empty() {
+                    continue;
+                }
+                let Ok(evt) = serde_json::from_str::<Value>(json_str) else {
+                    continue;
+                };
+                let evt_type = evt.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                let evt_sid = evt
+                    .get("data")
+                    .and_then(|d| d.get("sessionID"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if evt_sid != session_id {
+                    continue;
+                }
+
+                match evt_type {
+                    "session.text.delta" => {
+                        let delta_text = evt
+                            .get("data")
+                            .and_then(|d| d.get("delta"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        if delta_text.is_empty() {
+                            continue;
+                        }
+                        full_reply.push_str(delta_text);
+
+                        if buffering_tools {
+                            pending_buf.push_str(delta_text);
+                            let trimmed = pending_buf.trim_start();
+                            if !trimmed.is_empty() {
+                                let could_be_tool = "<tool_calls>".starts_with(trimmed)
+                                    || trimmed.starts_with("<tool_calls>");
+                                if !could_be_tool {
+                                    // Chắc chắn là trả lời chữ thường -> xả buffer & stream real-time luôn!
+                                    buffering_tools = false;
+                                    let to_send = std::mem::take(&mut pending_buf);
+                                    let delta_obj = if !sent_role {
+                                        sent_role = true;
+                                        json!({ "role": "assistant", "content": to_send })
+                                    } else {
+                                        json!({ "content": to_send })
+                                    };
+                                    let chunk = json!({
+                                        "id": id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": delta_obj,
+                                            "finish_reason": Value::Null
+                                        }]
+                                    });
+                                    if tx
+                                        .send(Ok(Event::default().data(chunk.to_string())))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        } else {
+                            let delta_obj = if !sent_role {
+                                sent_role = true;
+                                json!({ "role": "assistant", "content": delta_text })
+                            } else {
+                                json!({ "content": delta_text })
+                            };
+                            let chunk = json!({
+                                "id": id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta_obj,
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            if tx
+                                .send(Ok(Event::default().data(chunk.to_string())))
+                                .await
+                                .is_err()
+                            {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    "session.step.ended" => {
+                        ok_finished = true;
+                        break 'outer;
+                    }
+                    "session.error" => {
+                        let err_msg = evt
+                            .get("data")
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "OpenCode session error".to_string());
+                        state.logs.push(format!("SSE ERR: {err_msg}"));
+                        break 'outer;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Kết thúc: xử lý nếu còn nằm trong buffer `<tool_calls>` hoặc kết thúc bình thường
+        let mut finish_reason = "stop";
+        if buffering_tools && !pending_buf.is_empty() {
+            if let Some(calls) = parse_tool_calls_from_reply(&pending_buf) {
+                finish_reason = "tool_calls";
+                let openai_tool_calls: Vec<Value> = calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, c)| {
+                        let args_str = if c.arguments.is_string() {
+                            c.arguments.as_str().unwrap_or("{}").to_string()
+                        } else {
+                            c.arguments.to_string()
+                        };
+                        json!({
+                            "index": idx,
+                            "id": format!("call_{}", &Uuid::new_v4().simple().to_string()[..16]),
+                            "type": "function",
+                            "function": {
+                                "name": c.name,
+                                "arguments": args_str
+                            }
+                        })
+                    })
+                    .collect();
+                let tc_chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": openai_tool_calls
+                        },
+                        "finish_reason": Value::Null
+                    }]
+                });
+                let _ = tx
+                    .send(Ok(Event::default().data(tc_chunk.to_string())))
+                    .await;
+            } else {
+                // Không phải JSON tool_calls hợp lệ -> xả text bình thường
+                let delta_obj = if !sent_role {
+                    json!({ "role": "assistant", "content": pending_buf })
+                } else {
+                    json!({ "content": pending_buf })
+                };
+                let chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta_obj,
+                        "finish_reason": Value::Null
+                    }]
+                });
+                let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+            }
+        }
+
+        let end_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }]
+        });
+        let _ = tx
+            .send(Ok(Event::default().data(end_chunk.to_string())))
+            .await;
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+
+        // Dọn session tạm trên Warm Daemon
+        let _ = client
+            .delete(format!("{base}/api/session/{session_id}"))
+            .basic_auth("opencode", Some(&daemon_pw))
+            .send()
+            .await;
+
+        let ms = start.elapsed().as_millis();
+        state.logs.push(format!(
+            "POST /v1/chat/completions (Live SSE) {} ({ms} ms)",
+            if ok_finished { "OK" } else { "ERR" }
+        ));
+        state.history.push(RequestRecord {
+            id: Uuid::new_v4().simple().to_string()[..8].to_string(),
+            time: short_time(),
+            endpoint: "POST /v1/chat/completions (Live SSE)".to_string(),
+            model,
+            ok: ok_finished,
+            duration_ms: ms,
+            files_count: 0,
+            prompt_preview: truncate_str(&prompt, 240),
+            reply_preview: truncate_str(&full_reply, 2000),
+        });
+    });
+
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Real-time SSE Streaming (fallback qua CLI khi không bật Warm Daemon hoặc có ảnh đính kèm).
 async fn stream_openai_realtime(
     state: AppState,
     model: String,
