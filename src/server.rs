@@ -1870,7 +1870,7 @@ fn build_tool_calling_prompt(
     };
 
     format!(
-        "You have access to the following external function tools (JSON Schema):\n{tools_json}\n\nINSTRUCTIONS FOR TOOL CALLING:\n- {choice_hint}\n- If you decide to call one or more tools, respond ONLY with a single XML-wrapped JSON array and NO extra prose:\n<tool_calls>[{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}]</tool_calls>\n- If you do NOT need to call any tool, answer normally without <tool_calls> tags.\n\nConversation:\n{base_prompt}"
+        "You have access to the following external function tools (JSON Schema):\n{tools_json}\n\nINSTRUCTIONS FOR TOOL CALLING:\n- IMPORTANT: Do NOT invoke your own built-in/internal tools (such as bash, read, write, edit, glob, grep). Only use the external function tools defined above.\n- {choice_hint}\n- If you decide to call one or more external tools, respond ONLY with a single XML-wrapped JSON array and NO extra prose:\n<tool_calls>[{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}]</tool_calls>\n- If you do NOT need to call any tool, answer normally without <tool_calls> tags.\n\nConversation:\n{base_prompt}"
     )
 }
 
@@ -2240,8 +2240,21 @@ async fn stream_via_opencode_serve(
                         }
                     }
                     "session.step.ended" => {
-                        ok_finished = true;
-                        break 'outer;
+                        let finish = evt
+                            .get("data")
+                            .and_then(|d| d.get("finish"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("stop");
+                        if finish != "tool-calls" && finish != "tool_calls" {
+                            ok_finished = true;
+                            break 'outer;
+                        }
+                    }
+                    "session.idle" => {
+                        if !full_reply.is_empty() {
+                            ok_finished = true;
+                            break 'outer;
+                        }
                     }
                     "session.error" => {
                         let err_msg = evt
